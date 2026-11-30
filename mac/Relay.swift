@@ -48,6 +48,8 @@ final class Capture {
     private var sequence: UInt32 = 0
     private var callbacks = 0
     private let volumeLock = NSLock()
+    private let volumeQueue = DispatchQueue(label: "pairit.capture.volume", qos: .utility)
+    private var volumePolling = false
     private var cachedVolume: ComputerVolume?
     private var nextVolumeRead: TimeInterval = 0
     var computerVolume: ComputerVolume? { volumeLock.lock(); defer { volumeLock.unlock() }; return cachedVolume }
@@ -97,7 +99,8 @@ final class Capture {
         log("CAPTURE started; Mac output is muted while relaying")
     }
 
-    func adjustSync(_ milliseconds: Double) throws { try syncOutput.adjust(milliseconds: milliseconds) }
+    func adjustSync(_ milliseconds: Double) throws { try syncOutput.adjust(milliseconds: milliseconds, refreshClients: false) }
+    func adjustSync(_ milliseconds: Double, refreshClients: Bool) throws { try syncOutput.adjust(milliseconds: milliseconds, refreshClients: refreshClients) }
 
     private func capture(_ input: UnsafePointer<AudioBufferList>, _ hostTime: UInt64) {
         let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
@@ -141,10 +144,22 @@ final class Capture {
 extension Capture: RelayCaptureSource {
     func nextPacket() -> Data? {
         let now = ProcessInfo.processInfo.systemUptime
-        if now >= nextVolumeRead {
-            let value = syncOutput.computerVolume()
-            volumeLock.lock(); cachedVolume = value; volumeLock.unlock()
+        volumeLock.lock()
+        let shouldPoll = now >= nextVolumeRead && !volumePolling
+        if shouldPoll {
+            volumePolling = true
             nextVolumeRead = now + 0.05
+        }
+        volumeLock.unlock()
+        if shouldPoll {
+            volumeQueue.async { [weak self] in
+                guard let self else { return }
+                let value = self.syncOutput.computerVolume()
+                self.volumeLock.lock()
+                self.cachedVolume = value
+                self.volumePolling = false
+                self.volumeLock.unlock()
+            }
         }
         // Volume is applied per phone by RelayServer: phones that control their own
         // volume receive full-scale audio, older phones keep the Mac level applied.

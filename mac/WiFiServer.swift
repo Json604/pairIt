@@ -313,7 +313,7 @@ private final class WiFiPeer {
         timer.schedule(deadline: .now() + 1, repeating: 1)
         timer.setEventHandler { [weak self] in
             guard let self else { return }
-            if ProcessInfo.processInfo.systemUptime - self.lastActivity > (self.pairingRequestPending ? 45 : self.microphonePending ? 4 : self.isMicrophone ? 2 : self.authenticated ? 8 : 4) { self.stop() }
+            if ProcessInfo.processInfo.systemUptime - self.lastActivity > (self.pairingRequestPending ? 45 : self.microphonePending ? 4 : self.isMicrophone ? 2 : self.authenticated ? 14 : 4) { self.stop() }
         }
         self.timer = timer; timer.resume()
         connection.start(queue: queue)

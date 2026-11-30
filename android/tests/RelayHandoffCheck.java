@@ -39,8 +39,10 @@ public final class RelayHandoffCheck {
         require(!outputHold.acceptStatus(1 | 4 | 16 | (1 << 8)), "Output hold ignores offers");
         // Only an updated computer offers a paused phone a resume: after playback started on it.
         RelayHandoff pausedHold = new RelayHandoff(RelayHandoff.Intent.PAUSE);
-        require(pausedHold.acceptStatus(1 | 4 | 16 | (1 << 8)) && pausedHold.isCurrentOffer(1 | 4 | 16 | (1 << 8)), "Paused phone accepts a computer playback offer");
+        require(pausedHold.acceptStatus(1 | 4 | 8 | 16 | (1 << 8)), "Paused phone accepts computer playback offer with playerPaused bit set");
+        // 100 ms later on Mac, mediaPausedBy clears (bit 8 clears from 1 -> 0) before main thread runs:
         require(!pausedHold.acceptStatus(1 | 4 | 16 | (1 << 8)), "A paused-phone offer is consumed once");
+        require(pausedHold.isCurrentOffer(1 | 4 | 8 | 16 | (1 << 8)), "Offer remains valid across status bit 8 (playerPaused) transition");
         RelayHandoff desktop = new RelayHandoff(RelayHandoff.Intent.PAUSE);
         desktop.acceptStatus(1|4|2|16|(1<<8));
         require(desktop.desktopRequest(1|2|16|(1<<8))==1,"Explicit desktop resume can resume a manual pause");

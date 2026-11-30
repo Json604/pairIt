@@ -32,11 +32,16 @@ with tempfile.TemporaryDirectory(prefix="pairit-android-check-") as temporary:
                     str(android / "tests/ExplicitConnectionIntentCheck.java"),
                     str(android / "tests/ReleaseDownloadLinkCheck.java"),
                     str(android / "tests/RelayHandoffCheck.java"),
+                    str(android / "src/dev/bluetoothswitch/relay/BluetoothRelayBridge.java"),
+                    str(android / "src/dev/bluetoothswitch/relay/BleWakeUuid.java"),
+                    str(android / "tests/OpusWireAndBridgeCheck.java"),
                     ], check=True)
     subprocess.run(["java", "-cp", temporary,
                     "dev.bluetoothswitch.relay.ReleaseDownloadLinkCheck"], check=True)
     subprocess.run(["java", "-cp", temporary,
                     "dev.bluetoothswitch.relay.RelayHandoffCheck"], check=True)
+    subprocess.run(["java", "-cp", temporary,
+                    "dev.bluetoothswitch.relay.OpusWireAndBridgeCheck"], check=True)
 
     subprocess.run(["java", "-cp", temporary, "dev.bluetoothswitch.relay.DiscoveryRecordCheck"], check=True)
 

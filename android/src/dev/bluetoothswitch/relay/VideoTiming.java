@@ -26,7 +26,8 @@ final class VideoTiming {
         if (count < samples.length) return null;
         double[] sorted = samples.clone(); Arrays.sort(sorted);
         // Wait for the route's latency to settle instead of committing a warmup value.
-        if (sorted[5] - sorted[1] > 30) { count = 0; return null; }
+        // 45 ms accommodates BLE 15 ms connection-interval quantisation without locking noisy warmup values.
+        if (sorted[5] - sorted[1] > 45) { count = 0; return null; }
         locked = true;
         return (int)Math.round(sorted[3]);
     }

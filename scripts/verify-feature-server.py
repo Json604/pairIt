@@ -7,8 +7,8 @@ ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / os.environ.get('PAIRIT_VERIFY_OUTPUT', 'artifacts/feature-preview/verification')
 OUT.mkdir(parents=True, exist_ok=True)
 binary = OUT / 'feature-server-harness'
-subprocess.run(['xcrun','swiftc','-O','-swift-version','5','-framework','CoreAudio',
-                str(ROOT/'apple/ComputerVolume.swift'),str(ROOT/'mac/RelayServer.swift'),str(ROOT/'scripts/FeatureServerHarness.swift'),'-o',str(binary)],check=True)
+subprocess.run(['xcrun','swiftc','-O','-swift-version','5','-framework','CoreAudio','-framework','AudioToolbox',
+                str(ROOT/'apple/ComputerVolume.swift'),str(ROOT/'apple/OpusCodec.swift'),str(ROOT/'mac/RelayServer.swift'),str(ROOT/'scripts/FeatureServerHarness.swift'),'-o',str(binary)],check=True)
 with socket.socket() as reserve:
     reserve.bind(('127.0.0.1',0)); port=reserve.getsockname()[1]
 process=subprocess.Popen([str(binary),str(port)],stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,bufsize=1)
@@ -31,7 +31,7 @@ class Client:
     def __init__(self,number,read=True,extra=''):
         self.socket=socket.create_connection(('127.0.0.1',port),timeout=2)
         self.socket.settimeout(3);self.packets={};self.clocks=0;self.status=0;self.desktop=0;self.volume=None;self.error=None;self.running=True;self.presentation=None
-        self.volume_requests=[];self.last_sample=None;self.player=None
+        self.volume_requests=[];self.last_sample=None;self.player=None;self.opus_packets={}
         self.send('AUTH '+gateway_token+'\nHELLO '+format(number,'032x')+'\nSTATS CONTROLS1\nSTATS VOLUME1\n'+extra+'ACTIVE 1\n')
         if read:
             self.reader=threading.Thread(target=self.run,daemon=True);self.reader.start()
@@ -59,6 +59,12 @@ class Client:
                 if magic==0x35435342:self.volume_requests.append(seq);continue
                 if magic==0x36435342:self.player=seq;continue
                 if magic==0x31435342:self.clocks+=1;self.status=seq;continue
+                if magic==0x32415342:
+                    exp_frames,payload_len=struct.unpack('<HH',header[12:16])
+                    assert rate==48000 and exp_frames==960 and 1<=payload_len<=1500
+                    opus=self.read(payload_len)
+                    self.opus_packets[seq]=(stamp,len(opus),opus[0])
+                    continue
                 assert magic==0x31415342 and rate in(44100,48000) and frames<=8192
                 if frames:
                     pcm=self.read(frames*4);self.packets[seq]=(stamp,len(pcm));self.last_sample=struct.unpack('<h',pcm[:2])[0]
@@ -302,9 +308,16 @@ try:
     require(wait_for(lambda:smart.player==0,timeout=4),'Phones learn the Mac paused (silence) so earphone play starts it')
     presses=stats()['presses'];smart.send('STATS MEDIA1 PLAY\n')
     require(wait_for(lambda:stats()['presses']==presses+1),'Earphone play while the Mac is paused presses Play on the Mac')
-    smart.send('PARK 2 PAUSE\n');time.sleep(2.3);command('audio-on')
+    smart.send('PARK 2 PAUSE\n');time.sleep(1.65);command('audio-on')
     require(wait_for(lambda:smart.status>>8==2 and smart.status&16,timeout=4),'Mac play/next while the phone is paused offers that phone a resume')
     command('audio-off');smart.send('RESUME 3\n');time.sleep(.3)
+    # Mixed Opus (STATS OPUS1) + legacy PCM fanout on one shared capture:
+    opus_peer=Client(107,extra='STATS OPUS1\nSTATS VOLUME2\n');clients.append(opus_peer);opus_peer.send('RESUME 1\n')
+    command('audio-on')
+    require(wait_for(lambda:len(opus_peer.opus_packets)>=5 and len(opus_peer.packets)==0,timeout=4),'STATS OPUS1 listener receives compressed BSA2 Opus frames instead of raw PCM')
+    require(all(0<b<700 and (toc&0x03)==0 for _,b,toc in opus_peer.opus_packets.values()),'Encoded Opus frames are valid single-frame RFC 6716 packets')
+    require(len(smart.opus_packets)==0,'Non-Opus listeners never receive BSA2 Opus frames')
+    opus_peer.close();clients.remove(opus_peer);command('audio-off');time.sleep(.3)
     gap=Client(106,extra='STATS PLAYER1\n');clients.append(gap);gap.send('RESUME 1\n');command('audio-on');time.sleep(.5)
     gap.send('PARK 2 PAUSE\n');time.sleep(.3);command('audio-off');time.sleep(1);command('audio-on');time.sleep(1.2)
     require(not gap.status&16,'A short gap between songs does not resume a paused phone')

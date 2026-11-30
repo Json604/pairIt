@@ -2451,8 +2451,8 @@ static OSStatus	NullAudio_GetDevicePropertyData(AudioServerPlugInDriverRef inDri
 			//	fill out the return array
 			if(theNumberItemsToFetch > 0)
 			{
-				((AudioValueRange*)outData)[0].mMinimum = 48000.0;
-				((AudioValueRange*)outData)[0].mMaximum = 48000.0;
+				((AudioValueRange*)outData)[0].mMinimum = 44100.0;
+				((AudioValueRange*)outData)[0].mMaximum = 44100.0;
 			}
 			if(theNumberItemsToFetch > 1)
 			{
@@ -4084,8 +4084,6 @@ static OSStatus	NullAudio_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, 
 	OSStatus theAnswer = 0;
 	UInt64 theCurrentHostTime;
 	Float64 theHostTicksPerRingBuffer;
-	Float64 theHostTickOffset;
-	UInt64 theNextHostTime;
 	
 	//	check the arguments
 	FailWithAction(inDriver != gAudioServerPlugInDriverRef, theAnswer = kAudioHardwareBadObjectError, Done, "NullAudio_GetZeroTimeStamp: bad driver reference");
@@ -4097,15 +4095,16 @@ static OSStatus	NullAudio_GetZeroTimeStamp(AudioServerPlugInDriverRef inDriver, 
 	//	get the current host time
 	theCurrentHostTime = mach_absolute_time();
 	
-	//	calculate the next host time
+	//	calculate the current ring period from anchor host time so pauses or
+	//	multi-period client buffers never leave outHostTime lagging mach_absolute_time()
 	theHostTicksPerRingBuffer = gDevice_HostTicksPerFrame * ((Float64)kDevice_RingBufferSize);
-	theHostTickOffset = ((Float64)(gDevice_NumberTimeStamps + 1)) * theHostTicksPerRingBuffer;
-	theNextHostTime = gDevice_AnchorHostTime + ((UInt64)theHostTickOffset);
-	
-	//	go to the next time if the next host time is less than the current time
-	if(theNextHostTime <= theCurrentHostTime)
+	if(theCurrentHostTime >= gDevice_AnchorHostTime && theHostTicksPerRingBuffer > 0.0)
 	{
-		++gDevice_NumberTimeStamps;
+		UInt64 theElapsedPeriods = (UInt64)(((Float64)(theCurrentHostTime - gDevice_AnchorHostTime)) / theHostTicksPerRingBuffer);
+		if(theElapsedPeriods > gDevice_NumberTimeStamps)
+		{
+			gDevice_NumberTimeStamps = theElapsedPeriods;
+		}
 	}
 	
 	//	set the return values

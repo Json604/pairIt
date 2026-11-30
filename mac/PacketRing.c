@@ -1,7 +1,7 @@
 #include "PacketRing.h"
 #include <stdatomic.h>
 #include <stdlib.h>
-#define CAPACITY 32
+#define CAPACITY 128
 #define MAX_PACKET (24 + 8192 * 4)
 struct ARSlot { uint32_t length; _Alignas(8) uint8_t bytes[MAX_PACKET]; };
 struct ARPacketRing {

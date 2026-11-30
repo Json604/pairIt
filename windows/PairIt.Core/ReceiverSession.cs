@@ -44,13 +44,45 @@ internal sealed class ReceiverSession(TcpClient socket, SslStream stream) : IDis
     {
         lock (queueLock)
         {
-            if (closed != 0 || Volatile.Read(ref closeRequested) != 0 || queuedBytes + bytes.Length > 256 * 1024 ||
-                (pending.TryPeek(out var first) && IsOld(first))) return false;
-            pending.Enqueue(new(bytes, MonotonicClock.Nanoseconds));
+            if (closed != 0 || Volatile.Read(ref closeRequested) != 0) return false;
+            var now = MonotonicClock.Nanoseconds;
+            // Control frames (24 bytes) are never shed; transient Wi-Fi jitter (> 650 ms) drops
+            // oldest audio down to ~180 ms instead of tearing down the TLS session at 250 ms.
+            if (bytes.Length > 24 && (queuedBytes + bytes.Length > 256 * 1024 ||
+                (pending.TryPeek(out var first) && now - first.EnqueuedAt > 650_000_000L)))
+            {
+                ShedOldAudioLocked(now);
+                if (queuedBytes + bytes.Length > 256 * 1024) return true;
+            }
+            else if (queuedBytes + bytes.Length > 384 * 1024)
+            {
+                return false;
+            }
+            pending.Enqueue(new(bytes, now));
             queuedBytes += bytes.Length;
             available.Release();
             return true;
         }
+    }
+
+    private void ShedOldAudioLocked(long now)
+    {
+        var kept = new List<QueuedFrame>(pending.Count);
+        var removed = 0;
+        while (pending.TryDequeue(out var item))
+        {
+            if (item.Bytes.Length == 24 || now - item.EnqueuedAt <= 180_000_000L)
+            {
+                kept.Add(item);
+            }
+            else
+            {
+                queuedBytes -= item.Bytes.Length;
+                removed++;
+            }
+        }
+        foreach (var item in kept) pending.Enqueue(item);
+        while (removed-- > 0 && available.Wait(0)) { }
     }
 
     public async Task WriteFramesAsync()
@@ -67,10 +99,9 @@ internal sealed class ReceiverSession(TcpClient socket, SslStream stream) : IDis
                     frame = next;
                     queuedBytes -= frame.Bytes.Length;
                 }
-                if (IsOld(frame)) throw new IOException("Receiver fell behind.");
+                if (frame.Bytes.Length > 24 && IsOld(frame)) continue;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(Cancellation);
-                var remaining = 250 - (MonotonicClock.Nanoseconds - frame.EnqueuedAt) / 1_000_000d;
-                deadline.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1, remaining)));
+                deadline.CancelAfter(TimeSpan.FromMilliseconds(2000));
                 await stream.WriteAsync(frame.Bytes, deadline.Token).ConfigureAwait(false);
             }
         }
@@ -80,7 +111,7 @@ internal sealed class ReceiverSession(TcpClient socket, SslStream stream) : IDis
         }
     }
 
-    private static bool IsOld(QueuedFrame frame) => MonotonicClock.Nanoseconds - frame.EnqueuedAt > 250_000_000;
+    private static bool IsOld(QueuedFrame frame) => MonotonicClock.Nanoseconds - frame.EnqueuedAt > 700_000_000;
 
     public void DiscardQueuedAudio()
     {

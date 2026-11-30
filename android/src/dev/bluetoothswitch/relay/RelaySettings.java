@@ -2,9 +2,31 @@ package dev.bluetoothswitch.relay;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import java.util.Locale;
 import java.util.UUID;
 
 final class RelaySettings {
+    enum TransportMode {
+        AUTO("Auto (Bluetooth, then Wi-Fi)"),
+        BLUETOOTH("Bluetooth only"),
+        WIFI("Wi-Fi only");
+
+        final String label;
+        TransportMode(String label) { this.label = label; }
+
+        boolean allowsBluetooth() { return this == AUTO || this == BLUETOOTH; }
+        boolean allowsWifi() { return this == AUTO || this == WIFI; }
+
+        static TransportMode from(String raw) {
+            if (raw != null) {
+                for (TransportMode mode : values()) {
+                    if (mode.name().equalsIgnoreCase(raw.trim())) return mode;
+                }
+            }
+            return AUTO;
+        }
+    }
+
     private final SharedPreferences prefs;
     private final PairingArchive archive;
     RelaySettings(Context context) {
@@ -20,6 +42,15 @@ final class RelaySettings {
     void soundFeedback(boolean value) { prefs.edit().putBoolean("sound_feedback",value).apply(); }
     boolean autoReconnect() { return prefs.getBoolean("auto_reconnect", true); }
     void autoReconnect(boolean value) { prefs.edit().putBoolean("auto_reconnect",value).apply(); if(!value)outputRecovery(false); }
+    TransportMode transportMode() {
+        // Bluetooth L2CAP gateway is a macOS companion feature; Windows/Linux default to Wi-Fi unless overridden.
+        String p = platform().toLowerCase(Locale.US);
+        if ("windows".equals(p) || "linux".equals(p)) return TransportMode.WIFI;
+        return TransportMode.from(prefs.getString("transport_mode", TransportMode.AUTO.name()));
+    }
+    void transportMode(TransportMode mode) {
+        prefs.edit().putString("transport_mode", (mode == null ? TransportMode.AUTO : mode).name()).apply();
+    }
     String outputRecoveryPin() { return prefs.getString("output_recovery_pin", ""); }
     void outputRecovery(boolean waiting) {
         // Persist before returning from an output-loss/cancellation callback.
@@ -35,7 +66,18 @@ final class RelaySettings {
     void host(String host) { prefs.edit().putString("host_override", host.trim()).putString("host_override:"+pin(),host.trim()).apply(); }
     private static final class Candidate {final String pin,host;Candidate(String pin,String host){this.pin=pin;this.host=host;}}
     private static volatile Candidate candidate;
-    void discovered(String host,String pin){if(pin.equals(pin())&&validHost(host))candidate=new Candidate(pin,host);}
+    void discovered(String host, String pin) {
+        if (pin != null && pin.equals(pin()) && validHost(host)) {
+            candidate = new Candidate(pin, host);
+            // Persist fresh DHCP addresses so cold Bluetooth wake probes do not dial stale historical IPs.
+            if (!host.equals(host())) {
+                SharedPreferences.Editor edit = prefs.edit().putString("host", host);
+                try { archive.save(PairingCode.stored(host, pin, token(), computerName(), platform()), edit); }
+                catch (IllegalArgumentException ignored) { }
+                edit.apply();
+            }
+        }
+    }
     String connectionHost(String discovered) {
         if (!overrideHost().isEmpty()) return overrideHost();
         Candidate savedCandidate=candidate;
@@ -75,6 +117,8 @@ final class RelaySettings {
     void controlsSource(String value) { prefs.edit().putString("controls_source", value).apply(); }
     boolean askedNotifications() { return prefs.getBoolean("asked_controls_notifications", false); }
     void askedNotifications(boolean value) { prefs.edit().putBoolean("asked_controls_notifications", value).apply(); }
+    boolean askedBluetoothTransport() { return prefs.getBoolean("asked_bluetooth_transport", false); }
+    void askedBluetoothTransport(boolean value) { prefs.edit().putBoolean("asked_bluetooth_transport", value).apply(); }
     private String route(String route, boolean wifi) { return pin() + ":" + route + ":" + wifi; }
     int estimate(String route, boolean wifi) { return prefs.getInt("estimate:" + route(route, wifi), -1); }
     int correction(String route, boolean wifi) { return prefs.getInt("correction:" + route(route, wifi), 0); }
@@ -89,10 +133,13 @@ final class RelaySettings {
         prefs.edit().putInt("correction:" + route(route, wifi), Math.max(-500, Math.min(500, value))).apply();
     }
     static String profileKey(String pin, String override, String route, boolean interactive) {
-        return pin + ":" + route + (interactive ? ":interactive" : "") + (override.isEmpty() ? "" : ":manual:" + override) + ":true";
+        return profileKey(pin, override, route, interactive, false);
+    }
+    static String profileKey(String pin, String override, String route, boolean interactive, boolean bluetooth) {
+        return pin + ":" + route + (interactive ? ":interactive" : "") + (override.isEmpty() ? "" : ":manual:" + override) + (bluetooth ? ":bt" : ":true");
     }
     int profileEstimate(String key) { return key.isEmpty() ? -1 : prefs.getInt("estimate:" + key, -1); }
-    int profileCorrection(String key) { return prefs.getInt("correction:" + key, 0); }
+    int profileCorrection(String key) { return key.isEmpty() ? 0 : prefs.getInt("correction:" + key, 0); }
     int profileCompensation(String key) {
         int estimate = profileEstimate(key);
         return estimate < 0 ? -1 : Math.max(0, Math.min(2000, estimate + profileCorrection(key)));
@@ -112,7 +159,10 @@ final class RelaySettings {
         archive.save(code,edit);
         edit.remove("group_guest_pin").putString("host", code.host).putString("pin", code.pin).putString("token", code.token)
                 .putString("computer_name", code.name)
-                .remove("output_recovery_pin").putString("computer_platform", code.platform).putString("host_override",(code.pin.equals(pin())?overrideHost():prefs.getString("host_override:"+code.pin,""))).putBoolean("wifi", true).apply();
+                .putString("output_recovery_pin", autoReconnect() ? code.pin : "")
+                .putString("computer_platform", code.platform)
+                .putString("host_override",(code.pin.equals(pin())?overrideHost():prefs.getString("host_override:"+code.pin,"")))
+                .putBoolean("wifi", true).apply();
     }
     static boolean validHost(String host) {
         if (host == null || host.isEmpty() || host.length() > 253) return false;

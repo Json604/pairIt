@@ -95,6 +95,8 @@ final class RelayReceiver: ObservableObject {
         }
         // Probe computer reachability over pinned TLS before touching AVAudioSession,
         // and allow AVAudioSession up to 1.5 s to publish the newly connected Bluetooth route.
+        // Configure playback category (without activating session) so iOS reports Bluetooth A2DP outputs on cold background launch.
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         async let computerReady = PairingConfirmation.probeAvailable(computer, hostOverride: pairing.hostOverride)
         var selected: RelayOutput?
         for attempt in 0..<7 {
@@ -113,7 +115,7 @@ final class RelayReceiver: ObservableObject {
         bluetoothWakeTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard let self, !Task.isCancelled, self.connectionGeneration == ticket, self.playIntent else { return }
-            if UIApplication.shared.applicationState != .active && ![.playing, .buffering].contains(self.phase) {
+            if UIApplication.shared.applicationState != .active && ![.playing, .buffering, .reconnecting].contains(self.phase) {
                 // Computer became unreachable while away: release background audio cleanly
                 // without clearing outputRecoveryPin.
                 self.stopPlayback()
@@ -133,6 +135,7 @@ final class RelayReceiver: ObservableObject {
         guard outputRecovery.waiting else { return }
         guard UserDefaults.standard.object(forKey: "trustedAutoReconnect") as? Bool != false,
               let computer = pairing.mac else { cancelOutputRecovery(); return }
+        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
         let selected = [RelayOutput.bluetooth, .wired].first { $0.currentRoute() != nil }
         let permitted = !AudioPresentationGate.isPresenting && !calls.calls.contains(where: { !$0.hasEnded })
         guard outputRecovery.ready(externalReady: selected != nil, permitted: permitted), let selected else {
@@ -667,7 +670,7 @@ final class RelayReceiver: ObservableObject {
         groupTimingStatus = "";
         cancelOutputRecovery()
         endHoldBackgroundTask()
-        interruptedByPhoneAudio = reason == "PHONE"
+        interruptedByPhoneAudio = reason == "PHONE" || (reason == "PAUSE" && phase == .phone)
         pausedByUser = reason == "PAUSE" && phase == .paused
         playIntent = false; intentGeneration += 1
         queue.sync {
@@ -688,7 +691,9 @@ final class RelayReceiver: ObservableObject {
             self?.finishHeldTransport(ticket: ticket, task: task)
         }
         holdBackgroundTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+        // Keep the control connection alive across the iOS background task window (~25s) so quick
+        // pause/play on the computer does not immediately sever the socket 2 seconds after pausing.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25) { [weak self] in
             self?.finishHeldTransport(ticket: ticket, task: task)
         }
     }

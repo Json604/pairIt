@@ -41,6 +41,7 @@ final class MacCompanionModel: ObservableObject {
     @Published var phones: [RelayPhone] = []
     @Published var rememberedPhones: [NearbyPhones.Phone] = []
     @Published var connectingPhone: String?
+    @Published var bluetoothReady = false
     var connectPhone: (String) -> Void = { _ in }
     var forgetPhone: ([String]) -> Void = { _ in }
     /// Phones that connected before and are not connected now.
@@ -316,18 +317,19 @@ struct MacCompanionView: View {
                         .background(Color(white: 0.93), in: RoundedRectangle(cornerRadius: 9))
                     VStack(alignment: .leading, spacing: 2) {
                         Text(phone.name).font(.system(size: 12, weight: .semibold)).lineLimit(1)
-                        Text(phone.available ? "PairIt is open on this phone" : "Open PairIt on this phone to connect")
+                        Text(phone.available ? "PairIt is open on this phone" : model.bluetoothReady ? "Ready via Bluetooth" : "Turn on Bluetooth or open PairIt")
                             .font(.system(size: 10)).foregroundStyle(RelayPalette.secondary).lineLimit(1)
                     }
                     Spacer(minLength: 4)
+                    let canConnect = phone.available || model.bluetoothReady
                     Button { model.connectPhone(phone.id) } label: {
                         HStack(spacing: 5) {
                             if model.connectingPhone == phone.id { ProgressView().controlSize(.mini).tint(.white) }
                             Text(model.connectingPhone == phone.id ? "Connecting" : "Connect")
                         }.font(.system(size: 11, weight: .semibold)).padding(.horizontal, 10).frame(minHeight: 28)
                             .foregroundStyle(.white).background(RelayPalette.ink, in: Capsule())
-                    }.buttonStyle(RelayControlButtonStyle()).disabled(!phone.available || model.connectingPhone != nil)
-                        .help(phone.available ? "Connect \(phone.name) and start listening" : "Open PairIt on \(phone.name) first")
+                    }.buttonStyle(RelayControlButtonStyle()).disabled(!canConnect || model.connectingPhone != nil)
+                        .help(canConnect ? "Connect \(phone.name) and start listening" : "Turn on Bluetooth or open PairIt on \(phone.name)")
                     Button { model.forgetPhone(phone.allIDs) } label: {
                         Image(systemName: "xmark").font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(RelayPalette.secondary).frame(width: 24, height: 24)

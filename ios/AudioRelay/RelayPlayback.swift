@@ -13,6 +13,7 @@ final class RelayPlayback {
     private var startDeadline: Double = 0
     private var started: Double = 0
     private var previous: UInt32?
+    private var lastAcceptedTime: Double = 0
     private var fadeFrames = 0
     private var feedbackFrame: Int?
     func requestConnectionFeedback() { feedbackFrame = 0 }
@@ -65,7 +66,7 @@ final class RelayPlayback {
         reset(); format = nil; onRecovery?()
     }
     private func resetEpoch() {
-        scheduled = 0; sourceAnchor = 0; previous = nil; playing = false
+        scheduled = 0; sourceAnchor = 0; previous = nil; lastAcceptedTime = 0; playing = false
         feedbackFrame = nil
         fadeFrames = 0; estimates.removeAll(); lockedEstimate = false; lastEstimate = 0
         lastDrift = 0; referencePhase = nil; filteredError = 0; speed.rate = 1
@@ -91,13 +92,22 @@ final class RelayPlayback {
             learn(packet)
             return // Learning samples are discarded; the next packet supplies a fresh anchor.
         }
-        let discontinuity = previous.map { packet.sequence != ($0 &+ 1) } ?? false
-        if discontinuity { recover() }
-        previous = packet.sequence; receivedFrames += Int64(packet.frames)
-        if playing, let stamp = player.lastRenderTime, let position = player.playerTime(forNodeTime: stamp), position.isSampleTimeValid {
-            let remaining = scheduled - position.sampleTime
-            if remaining < 0 || remaining > Int64(format.sampleRate * max(1.2, cushion + prime + 0.250)) { recover() }
+        let idleResume = playing && lastAcceptedTime > 0 && (now - lastAcceptedTime) > 0.250
+        lastAcceptedTime = now
+        if idleResume {
+            // Clean re-anchor after a video pause on the computer without counting an error recovery.
+            player.stop()
+            resetEpoch()
+            lastAcceptedTime = now
+        } else {
+            let discontinuity = previous.map { packet.sequence != ($0 &+ 1) && packet.sequence > ($0 &+ 6) } ?? false
+            if discontinuity { recover() }
+            if playing, let stamp = player.lastRenderTime, let position = player.playerTime(forNodeTime: stamp), position.isSampleTimeValid {
+                let remaining = scheduled - position.sampleTime
+                if remaining < -Int64(format.sampleRate * 0.040) || remaining > Int64(format.sampleRate * max(1.2, cushion + prime + 0.250)) { recover() }
+            }
         }
+        previous = packet.sequence; receivedFrames += Int64(packet.frames)
         if scheduled == 0 { sourceAnchor = source; startDeadline = source + cushion; fadeFrames = Int(format.sampleRate * 0.005) }
         guard let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(packet.frames)), let channels = buffer.floatChannelData else { return }
         buffer.frameLength = AVAudioFrameCount(packet.frames)

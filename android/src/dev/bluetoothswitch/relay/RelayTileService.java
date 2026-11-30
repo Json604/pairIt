@@ -25,6 +25,10 @@ public final class RelayTileService extends TileService {
         if (isLocked()) { unlockAndRun(this::toggle); return; }
         toggle();
     }
+    private boolean activeRelay() {
+        RelayState state = RelayService.state;
+        return RelayService.isLive() && state.macSelected() && state.phase != RelayState.Phase.PAUSED;
+    }
     private void toggle() {
         RelaySettings settings = new RelaySettings(this);
         if (AppOpenAds.isPresenting()) {
@@ -32,11 +36,9 @@ public final class RelayTileService extends TileService {
             return;
         }
         boolean bluetooth = Build.VERSION.SDK_INT < 31 || checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
-        // Notification permission is not needed to start playback from the tile.
-        // Android may hide notification controls when the permission is declined.
         if (!settings.paired() || (settings.output() == OutputRoute.BLUETOOTH && !bluetooth)) { openReceiver(); return; }
         try {
-            startForegroundService(new Intent(this, RelayService.class).setAction(RelayService.state.macSelected() ? "USE_PHONE" : "PLAY"));
+            startForegroundService(new Intent(this, RelayService.class).setAction(activeRelay() ? "USE_PHONE" : "PLAY"));
             handler.postDelayed(this::update, 250);
         } catch (IllegalStateException | SecurityException error) { openReceiver(); }
     }
@@ -45,17 +47,15 @@ public final class RelayTileService extends TileService {
         if (Build.VERSION.SDK_INT >= 34) startActivityAndCollapse(PendingIntent.getActivity(this, 18, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
         else openBeforeAndroid14(intent);
     }
-    // The PendingIntent overload does not exist before API 34. This method is
-    // reached only on older Android versions, where the Intent form is valid.
     @android.annotation.SuppressLint("StartActivityAndCollapseDeprecated")
     private void openBeforeAndroid14(Intent intent) { startActivityAndCollapse(intent); }
     private void update() {
         Tile tile = getQsTile(); if (tile == null) return;
-        RelayState state = RelayService.state;
+        boolean active = activeRelay();
         tile.setLabel(getString(R.string.app_name));
-        tile.setSubtitle(state.macSelected() ? "computer audio" : "Tap for computer audio");
-        tile.setState(state.macSelected() ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
-        if (Build.VERSION.SDK_INT >= 30) tile.setStateDescription(state.macSelected() ? "Computer selected. Tap to use phone audio." : "Tap to listen to the computer.");
+        tile.setSubtitle(active ? "computer audio" : "Tap for computer audio");
+        tile.setState(active ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
+        if (Build.VERSION.SDK_INT >= 30) tile.setStateDescription(active ? "Computer selected. Tap to use phone audio." : "Tap to listen to the computer.");
         tile.updateTile();
     }
 }

@@ -33,6 +33,9 @@ final class RelayTransport {
     private var browser: NWBrowser?
     private var pathMonitor: NWPathMonitor?
     private var discovered: NWEndpoint?
+    private var opusDecoder: OpusDecoder48k?
+    private var bluetoothClient: BluetoothRelayClient?
+    private(set) var usingBluetooth = false
     private var timer: DispatchSourceTimer?
     private var healthTimer: DispatchSourceTimer?
     private var lastTrafficAt = RelayClock.nanoseconds
@@ -176,7 +179,10 @@ final class RelayTransport {
                 return false
             })?.endpoint
         }
-        if hostOverride == nil { self.browser = browser; browser.start(queue: queue) }
+        if hostOverride == nil {
+            self.discovered = PairingConfirmation.cachedEndpoint(forPin: mac.pin)
+            self.browser = browser; browser.start(queue: queue)
+        }
         connect()
     }
     private var stopCompletion: (() -> Void)?
@@ -197,6 +203,8 @@ final class RelayTransport {
         healthTimer?.cancel(); healthTimer = nil
         timer?.cancel(); timer = nil; browser?.cancel(); browser = nil
         pathMonitor?.cancel(); pathMonitor = nil
+        bluetoothClient?.close(); bluetoothClient = nil; usingBluetooth = false
+        opusDecoder = nil
         let old = connection; connection = nil; old?.cancel(); bytes.removeAll()
         let completed = stopCompletion; stopCompletion = nil; completed?()
     }
@@ -271,20 +279,57 @@ final class RelayTransport {
         guard running else { return }
         onState?(connections == 0 ? "Connecting to your computer" : "Reconnecting to your computer")
         clockSamples = 0; bestRTT = .max; clockWindow = 0; pingCount = 0; bytes.removeAll()
+        opusDecoder?.reset()
+        bluetoothClient?.close(); bluetoothClient = nil; usingBluetooth = false
         onPresentationTarget?(0, 0, 0)
         capabilitiesKnown = false; controlStatus = 0; intentToken = 1; sentToken = 0; offeredToken = 0; consumedDesktopRequest = 0; desktopStatus = 0
         sentPhoneVolume = nil
         outputRequestPing = nil // Retry an unacknowledged user choice on the new socket.
+        let mode = UserDefaults.standard.string(forKey: "transportMode") ?? "auto"
+        #if os(iOS) && !targetEnvironment(simulator)
+        if hostOverride == nil && (mode == "bluetooth" || mode == "auto") && (mac.platform == "macos" || mac.platform == "mac") {
+            let bt = BluetoothRelayClient(expectedPin: mac.pin)
+            bluetoothClient = bt
+            let ticket = retryTicket
+            bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 4.0 : 2.5) { [weak self] localPort in
+                guard let self else { return }
+                self.queue.async {
+                    guard self.running, self.retryTicket == ticket else { bt.close(); return }
+                    if let localPort, let nwPort = NWEndpoint.Port(rawValue: localPort) {
+                        self.usingBluetooth = true
+                        self.openTlsConnection(to: .hostPort(host: "127.0.0.1", port: nwPort))
+                    } else {
+                        self.bluetoothClient = nil
+                        if mode == "bluetooth" {
+                            self.reconnect()
+                        } else {
+                            let fallback = self.discovered ?? PairingConfirmation.cachedEndpoint(forPin: self.mac.pin) ?? .hostPort(host: .init(self.mac.host), port: self.port)
+                            self.openTlsConnection(to: fallback)
+                        }
+                    }
+                }
+            }
+            return
+        }
+        #endif
+        let endpoint = hostOverride.map { NWEndpoint.hostPort(host: .init($0), port: port) }
+            ?? discovered ?? PairingConfirmation.cachedEndpoint(forPin: mac.pin) ?? .hostPort(host: .init(mac.host), port: port)
+        openTlsConnection(to: endpoint)
+    }
+
+    private func openTlsConnection(to endpoint: NWEndpoint) {
+        guard running else { return }
         var identityRejected = false
         let parameters = RelaySecurity.parameters(pin: mac.pin, queue: queue) { identityRejected = true }
-        let endpoint = hostOverride.map { NWEndpoint.hostPort(host: .init($0), port: port) } ?? discovered ?? .hostPort(host: .init(mac.host), port: port)
         let current = NWConnection(to: endpoint, using: parameters); connection = current
         current.stateUpdateHandler = { [weak self, weak current] state in
             guard let self, let current, self.connection === current, self.running else { return }
             switch state {
             case .ready:
                 self.retry = 0; self.connections += 1; self.lastReceived = RelayClock.nanoseconds
-                self.send(self.mac.token + "\nHELLO " + RelayInstallation.identifier + "\nNAME1 " + NearbyDevices.encodedName + "\nSTATS CONTROLS1\nSTATS VOLUME1\nSTATS VOLUME2\nSTATS CONTROLS2\nSTATS PLAYER1\n")
+                // Pause active Bonjour multicast browsing once connected so AWDL scans do not stall audio.
+                self.browser?.cancel(); self.browser = nil
+                self.send(self.mac.token + "\nHELLO " + RelayInstallation.identifier + "\nNAME1 " + NearbyDevices.encodedName + "\nSTATS CONTROLS1\nSTATS VOLUME1\nSTATS VOLUME2\nSTATS CONTROLS2\nSTATS PLAYER1\nSTATS OPUS1\n")
                 self.send(self.alignmentReport); self.sendPhoneVolume()
                 if let value = self.compensation { self.send("SYNC \(value)\n") }
                 self.onState?("Getting audio ready"); self.startTimer(); self.receive(current)
@@ -303,10 +348,11 @@ final class RelayTransport {
         }
     }
     private func reconnect() {
-        guard running, connection != nil else { return }
-        if !["RESUME", "PHONE"].contains(intent) || UserDefaults.standard.object(forKey: "trustedAutoReconnect") as? Bool == false {
+        guard running, connection != nil || bluetoothClient != nil else { return }
+        if !["RESUME", "PHONE", "PAUSE"].contains(intent) || UserDefaults.standard.object(forKey: "trustedAutoReconnect") as? Bool == false {
             suspend(); onUnavailable?(); return
         }
+        bluetoothClient?.close(); bluetoothClient = nil; usingBluetooth = false
         let old = connection; connection = nil; old?.cancel(); timer?.cancel(); timer = nil
         bytes.removeAll(); onReset?(); onState?("Reconnecting to your computer")
         retry += 1; retryTicket += 1; let ticket = retryTicket
@@ -321,7 +367,7 @@ final class RelayTransport {
         timer.setEventHandler { [weak self] in
             guard let self else { return }
             let now = RelayClock.nanoseconds
-            if now - self.lastReceived > 8_000_000_000 { self.reconnect(); return }
+            if now - self.lastReceived > 14_000_000_000 { self.reconnect(); return }
             self.pingCount += 1
             if self.pingCount < 10 || self.pingCount % 4 == 0 {
                 self.send("PING \(now)\n")
@@ -403,6 +449,27 @@ final class RelayTransport {
                 }
                 lastTrafficAt = RelayClock.nanoseconds
                 bytes.removeFirst(24); acceptControl(status, echoedPing: sent); continue
+            }
+            if magic == 0x32415342 {
+                let sequence: UInt32 = integer(at: 4), rate: UInt32 = integer(at: 8)
+                let expectedFrames: UInt16 = integer(at: 12), payloadBytes: UInt16 = integer(at: 14)
+                let captured: UInt64 = integer(at: 16)
+                guard rate == 48000, (120...2880).contains(Int(expectedFrames)),
+                      (1...1500).contains(Int(payloadBytes)), captured <= UInt64(Int64.max) else { return false }
+                let length = 24 + Int(payloadBytes)
+                guard bytes.count >= length else { return true }
+                let opusPayload = Data(bytes.dropFirst(24).prefix(Int(payloadBytes)))
+                bytes.removeFirst(length)
+                if opusDecoder == nil { opusDecoder = OpusDecoder48k() }
+                if let pcm = opusDecoder?.decode(opusPayload, expectedFrames: Int(expectedFrames)), !pcm.isEmpty {
+                    let decodedFrames = UInt32(pcm.count / 4)
+                    if clockSamples >= 3, intent == "RESUME", capabilitiesKnown, requestedComputerOutput != true, controlStatus & 192 != 192,
+                       controlStatus & 1 == 0 || (controlStatus >> 8 == intentToken && controlStatus & 4 == 0) {
+                        lastTrafficAt = RelayClock.nanoseconds
+                        onPacket?(RelayPacket(sequence: sequence, rate: rate, frames: decodedFrames, capturedAt: Int64(captured), pcm: pcm), clockOffset)
+                    }
+                }
+                continue
             }
             guard magic == 0x31415342 else { return false }
             let sequence: UInt32 = integer(at: 4), rate: UInt32 = integer(at: 8), frames: UInt32 = integer(at: 12)

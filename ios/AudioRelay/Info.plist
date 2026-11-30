@@ -42,6 +42,8 @@
 	</array>
 	<key>NSCameraUsageDescription</key>
 	<string>Scan the pairing code shown in PairIt on your computer. No photos or video are saved.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Stream audio directly from your paired Mac over Bluetooth.</string>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>PairIt uses your local network to receive audio from your paired computer. Audio stays between your devices.</string>
 	<key>PairItBannerAdUnitID</key>

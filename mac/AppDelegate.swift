@@ -4,6 +4,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var server = RelayServer()
     private lazy var wifi = WiFiServer(upstreamToken: server.gatewayToken)
+    private let bluetooth = BluetoothServer()
     private let model = MacCompanionModel()
     private let mediaKeys = MacMediaKeys()
     private let nearbyPhones = NearbyPhones()
@@ -64,7 +65,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         model.forgetPhone = { [weak self] ids in
             guard let self else { return }
             if let current = self.model.connectingPhone, ids.contains(current) {
-                self.model.connectingPhone = nil; self.connectDeadline?.cancel()
+                self.model.connectingPhone = nil; self.connectDeadline?.cancel(); self.bluetooth.stopWake()
             }
             self.nearbyPhones.forget(ids)
         }
@@ -72,19 +73,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let self, self.model.connectingPhone == nil, self.model.sharing else { return }
             self.model.connectingPhone = id
             self.wifi.expectConnection(from: id)
-            self.nearbyPhones.requestConnection(id) { [weak self] sent in
-                guard let self else { return }
-                guard sent else {
-                    self.model.connectingPhone = nil
-                    self.model.showFeedback("Couldn’t reach that phone. Open PairIt on it, on the same Wi-Fi.", isError: true); return
-                }
-                let deadline = DispatchWorkItem { [weak self] in
+            self.bluetooth.wakePhone(installation: id) { [weak self] bleSent in
+                guard let self, self.model.connectingPhone == id else { return }
+                self.nearbyPhones.requestConnection(id) { [weak self] wifiSent in
                     guard let self, self.model.connectingPhone == id else { return }
-                    self.model.connectingPhone = nil
-                    self.model.showFeedback("The phone didn’t connect. Keep PairIt open on it and try again.", isError: true)
+                    guard bleSent || wifiSent else {
+                        self.model.connectingPhone = nil
+                        self.model.showFeedback("Couldn’t reach that phone. Turn on Bluetooth or open PairIt on it.", isError: true); return
+                    }
+                    let deadline = DispatchWorkItem { [weak self] in
+                        guard let self, self.model.connectingPhone == id else { return }
+                        self.model.connectingPhone = nil
+                        self.bluetooth.stopWake()
+                        self.model.showFeedback("The phone didn’t connect. Check Bluetooth or open PairIt on it and try again.", isError: true)
+                    }
+                    self.connectDeadline?.cancel(); self.connectDeadline = deadline
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: deadline)
                 }
-                self.connectDeadline?.cancel(); self.connectDeadline = deadline
-                DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: deadline)
             }
         }
         model.mediaKeysAllowed = mediaKeys.available
@@ -143,6 +148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         terminationSignal = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
         terminationSignal?.setEventHandler { NSApp.terminate(nil) }; terminationSignal?.resume()
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep), name: NSWorkspace.willSleepNotification, object: nil)
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake), name: NSWorkspace.didWakeNotification, object: nil)
         startSharing(announceCompletion: false)
         setupTimer = Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -208,8 +214,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.animates = false
         popover.performClose(nil)
     }
-    func popoverWillShow(_ notification: Notification) { item.button?.highlight(true) }
-    func popoverWillClose(_ notification: Notification) { cancelPresentationRetry(); item.button?.highlight(false) }
+    func popoverWillShow(_ notification: Notification) { item.button?.highlight(true); nearbyPhones.setStreamingActive(false) }
+    func popoverWillClose(_ notification: Notification) { cancelPresentationRetry(); item.button?.highlight(false); nearbyPhones.setStreamingActive(model.receiverCount > 0 && !model.computerOutput) }
     func popoverDidShow(_ notification: Notification) {
         traceUI("did show")
         guard !interfacePreview, !ProcessInfo.processInfo.arguments.contains("--ui-review") else { return }
@@ -251,7 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         lifecycle.async { [weak self] in
             // stop() can wait for capture cleanup. It must not block animation,
             // hover, navigation or the progress indicator on the main thread.
-            currentWiFi.stop(); currentServer.stop(); self?.nearbyPhones.stop()
+            currentWiFi.stop(); currentServer.stop(); self?.bluetooth.stop(); self?.nearbyPhones.stop()
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.model.sharing = false; self.model.microphoneEnabled = false; self.model.connected = false; self.model.phones = []; self.model.receiverCount = 0; self.model.parkedCount = 0; self.model.outputHeld = false; self.model.computerOutput = false
@@ -293,7 +299,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             guard let self, self.server === nextServer else { return }
             if self.model.phones != phones { self.model.phones = phones }
             self.nearbyPhones.remember(phones)
-            if let id = self.model.connectingPhone, phones.contains(where: { $0.installation == id }) { self.model.connectingPhone = nil; self.connectDeadline?.cancel() }
+            if let id = self.model.connectingPhone, phones.contains(where: { $0.installation == id }) {
+                self.model.connectingPhone = nil; self.connectDeadline?.cancel(); self.bluetooth.stopWake()
+            }
+        }
+        bluetooth.onReady = { [weak self] ready in
+            guard let self else { return }
+            self.model.bluetoothReady = ready
+        }
+        bluetooth.onStatus = { [weak self] status in
+            guard let self, self.model.sharing else { return }
+            if status == "Bluetooth off" || status.contains("Allow Bluetooth") {
+                self.model.network = status
+            }
         }
         nextServer.onStatus = { [weak self, weak nextServer] value in
             guard let self, self.server === nextServer, self.model.sharingAction != .pausing else { return }
@@ -313,6 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let previouslyConnected = self.model.connected
             self.model.receiverCount = count; self.model.parkedCount = parked; self.model.receiverDetail = detail
             self.model.connected = count + parked > 0
+            self.nearbyPhones.setStreamingActive(!self.popover.isShown && count > 0 && !self.model.computerOutput)
             if self.model.connected && !previouslyConnected { self.model.pairingConfirmed = true }
             if !self.model.connected { self.model.pairingConfirmed = false }
         }
@@ -352,10 +371,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
         }
         lifecycle.async { [weak self] in
-            previousWiFi.stop(); previousServer.stop()
+            self?.bluetooth.stop(); previousWiFi.stop(); previousServer.stop()
             do {
                 try nextServer.start(); try nextWiFi.start()
                 let code = nextWiFi.pairingCode
+                self?.bluetooth.start(pin: nextWiFi.pairingPin, token: nextWiFi.pairingToken)
                 self?.nearbyPhones.start(token: nextWiFi.pairingToken, pin: nextWiFi.pairingPin)
                 let address = LocalIdentity.currentHost()
                 DispatchQueue.main.async { [weak self] in
@@ -386,12 +406,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
     }
     @objc private func willSleep() { closePopover(animated: false); server.disconnect(); wifi.stopMicrophones() }
+    @objc private func didWake() { if model.sharing { bluetooth.handleSystemWake() } }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool { showPopover(); return true }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
     func applicationWillTerminate(_ notification: Notification) {
         setupTimer?.invalidate(); cancelPresentationRetry(); removeClickMonitors()
         if let escapeMonitor { NSEvent.removeMonitor(escapeMonitor) }
         let currentServer = server, currentWiFi = wifi
-        lifecycle.sync { currentWiFi.stop(); currentServer.stop() }
+        lifecycle.sync { self.bluetooth.stop(); currentWiFi.stop(); currentServer.stop() }
     }
 }

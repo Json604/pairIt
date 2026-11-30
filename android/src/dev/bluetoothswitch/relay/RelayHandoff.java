@@ -29,7 +29,11 @@ final class RelayHandoff {
     /** The computer can pause/resume its own media player (Windows media session, Mac media keys). */
     synchronized boolean playerControl() { return supported() && (status & 2) != 0; }
     synchronized boolean isCurrentOffer(int value) {
-        return (intent == Intent.PHONE || intent == Intent.PAUSE) && status == value && (value >>> 8) == token && (value & 20) == 20;
+        return (intent == Intent.PHONE || intent == Intent.PAUSE)
+                && offeredToken == token
+                && (value >>> 8) == token
+                && (status >>> 8) == token
+                && (status & 4) != 0;
     }
     synchronized int desktopRequest(int command) {
         desktopStatus=command;

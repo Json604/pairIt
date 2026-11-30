@@ -34,16 +34,37 @@ final class PairingConfirmation {
             probe.start { continuation.resume(returning: $0) }
         }
     }
+    /// Cached Bonjour endpoint from the most recent successful probe so `RelayTransport` connects
+    /// immediately to the live endpoint when DHCP changed `computer.host`.
+    private static let endpointCacheLock = NSLock()
+    private static var cachedEndpoints: [String: NWEndpoint] = [:]
+    static func cachedEndpoint(forPin pin: String) -> NWEndpoint? {
+        endpointCacheLock.lock(); defer { endpointCacheLock.unlock() }
+        return cachedEndpoints[pin]
+    }
+    private static func setCachedEndpoint(_ endpoint: NWEndpoint?, forPin pin: String) {
+        endpointCacheLock.lock(); defer { endpointCacheLock.unlock() }
+        if let endpoint { cachedEndpoints[pin] = endpoint }
+        else { cachedEndpoints.removeValue(forKey: pin) }
+    }
     /// Read-only pinned-TLS check that the paired computer is awake, sharing, and has a free slot.
     /// Does not start computer capture or touch iOS AVAudioSession.
     static func probeAvailable(_ computer: PairedMac, hostOverride: String? = nil, timeoutSeconds: Double = 2.5) async -> Bool {
         let targetHost = hostOverride ?? computer.host
         guard PairedMac.validHost(targetHost) else { return false }
         let direct = await probeEndpoint(.hostPort(host: .init(targetHost), port: 5002), pin: computer.pin, timeoutSeconds: timeoutSeconds)
-        if direct || hostOverride != nil { return direct }
-        // If DHCP moved the computer, look up its Bonjour service briefly before giving up.
+        if direct {
+            setCachedEndpoint(nil, forPin: computer.pin)
+            return true
+        }
+        if hostOverride != nil { return false }
+        // If DHCP moved the computer, look up its Bonjour service briefly and cache it for RelayTransport.
         guard let bonjour = await discoverComputerEndpoint(pin: computer.pin, timeoutSeconds: 2.5) else { return false }
-        return await probeEndpoint(bonjour, pin: computer.pin, timeoutSeconds: timeoutSeconds)
+        let ok = await probeEndpoint(bonjour, pin: computer.pin, timeoutSeconds: timeoutSeconds)
+        if ok {
+            setCachedEndpoint(bonjour, forPin: computer.pin)
+        }
+        return ok
     }
     private static func probeEndpoint(_ endpoint: NWEndpoint, pin: String, timeoutSeconds: Double) async -> Bool {
         await withCheckedContinuation { continuation in

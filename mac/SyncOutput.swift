@@ -97,17 +97,18 @@ final class SyncOutput {
         log("SYNC driver output=\(output) original=\(original) presentationMs=\(milliseconds)")
     }
 
-    func adjust(milliseconds: Double) throws {
+    func adjust(milliseconds: Double, refreshClients: Bool = false) throws {
         guard output != 0, Self.selectedOutput() == output else { return }
         try setLatency(milliseconds)
-        // Some clients (including Chromium's AUHAL stream) cache hardware latency
-        // when opening a stream. Reopen once after a stable route measurement.
-        // The process tap continues muting local output throughout this transition.
-        try check(Self.select(original), "Refresh media timing")
-        Thread.sleep(forTimeInterval: 0.15)
-        guard Self.selectedOutput() == original else { return }
-        try check(Self.select(output), "Restore Audio Relay output")
-        log("SYNC refreshed presentationMs=\(milliseconds)")
+        if refreshClients {
+            // Chromium / browsers cache kAudioDevicePropertyLatency when opening their AUHAL stream.
+            // Only bounce the route on large latency changes (>= 40 ms), never on small jitter updates.
+            try check(Self.select(original), "Refresh media timing")
+            Thread.sleep(forTimeInterval: 0.12)
+            guard Self.selectedOutput() == original else { return }
+            try check(Self.select(output), "Restore Audio Relay output")
+        }
+        log("SYNC refreshed presentationMs=\(milliseconds) bounce=\(refreshClients)")
     }
 
     private func setLatency(_ milliseconds: Double) throws {

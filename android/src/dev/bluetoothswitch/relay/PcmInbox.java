@@ -3,10 +3,16 @@ package dev.bluetoothswitch.relay;
 import java.io.*;
 import java.nio.*;
 import java.util.concurrent.*;
+import java.util.function.Supplier;
 
 /** Network reception must keep draining while Android initializes or blocks in AudioTrack. */
 final class PcmInbox {
-    static final class GroupFull extends IOException { GroupFull(){super("Listening group is full");} }
+    interface FrameDecoder extends Closeable {
+        byte[] decode(byte[] payload, int frames) throws IOException;
+        @Override default void close() throws IOException { }
+    }
+
+    static final class GroupFull extends IOException { GroupFull() { super("Listening group is full"); } }
     static final class Packet {
         final int rate, frames;
         final byte[] pcm;
@@ -15,9 +21,12 @@ final class PcmInbox {
             this.rate = rate; this.frames = frames; this.capturedAt = capturedAt; this.sequence = sequence; this.pcm = pcm;
         }
     }
-    // About 1.4 seconds at 256 frames. A ceiling, never a prefill target.
+
+    // About 1.4 seconds at 256 frames (5.1 seconds at 960-frame Opus). A ceiling, never a prefill target.
     private final ArrayBlockingQueue<Packet> queue = new ArrayBlockingQueue<>(256);
+    private final Supplier<FrameDecoder> opusDecoderFactory;
     private volatile IOException failure;
+    volatile boolean opusActive;
     java.util.function.IntConsumer onControlStatus, onDesktopRequest, onComputerVolume, onVolumeSet, onPlayerState;
     Runnable onHeartbeat;
     volatile long framesReceived, sequenceGaps, discarded;
@@ -27,6 +36,10 @@ final class PcmInbox {
     volatile int clockSamples;
     volatile int presentationTargetMs, presentationListeners, presentationCapable;
     private volatile long clockWindow;
+
+    PcmInbox() { this(null); }
+    PcmInbox(Supplier<FrameDecoder> opusDecoderFactory) { this.opusDecoderFactory = opusDecoderFactory; }
+
     private void clockSample(long sent, long server, long received) {
         if (sent < 0 || server < 0) return;
         long roundTrip = received - sent;
@@ -43,12 +56,16 @@ final class PcmInbox {
 
     void read(InputStream stream) {
         android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_AUDIO);
-        DataInputStream input = new DataInputStream(stream);
+        DataInputStream input = new DataInputStream(new BufferedInputStream(stream, 16384));
         long previous = -1;
+        int streamMagic = 0;
+        byte[] header = new byte[24];
+        ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+        FrameDecoder opusDecoder = null;
         try {
             while (true) {
-                byte[] header = new byte[24]; input.readFully(header);
-                ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
+                input.readFully(header);
+                h.clear();
                 int magic = h.getInt();
                 if (magic == 0x34435342) {
                     int target = h.getInt();
@@ -80,20 +97,66 @@ final class PcmInbox {
                     if (onVolumeSet != null) onVolumeSet.accept(level);
                     continue;
                 }
-                if(magic==0x32435342){int command=h.getInt();if(onDesktopRequest!=null)onDesktopRequest.accept(command);continue;}
+                if (magic == 0x32435342) {
+                    int command = h.getInt();
+                    if (onDesktopRequest != null) onDesktopRequest.accept(command);
+                    continue;
+                }
                 if (magic == 0x31435342) {
                     int controlStatus = h.getInt(); long sent = h.getLong(), server = h.getLong();
                     if (onHeartbeat != null) onHeartbeat.run();
                     if (onControlStatus != null) onControlStatus.accept(controlStatus);
                     clockSample(sent, server, System.nanoTime()); continue;
                 }
+                if (magic == 0x32415342) {
+                    // BSA2: 48 kHz stereo Opus packet (sent only when phone advertised STATS OPUS1).
+                    long sequence = Integer.toUnsignedLong(h.getInt());
+                    int rate = h.getInt();
+                    int expectedFrames = Short.toUnsignedInt(h.getShort());
+                    int payloadBytes = Short.toUnsignedInt(h.getShort());
+                    long capturedAt = h.getLong();
+                    if (rate != 48000 || expectedFrames < 120 || expectedFrames > 2880
+                            || payloadBytes < 1 || payloadBytes > 1500 || capturedAt < 0) {
+                        throw new IOException("Unsupported Opus packet format");
+                    }
+                    byte[] payload = new byte[payloadBytes];
+                    input.readFully(payload);
+                    if (onHeartbeat != null) onHeartbeat.run();
+                    if (opusDecoder == null) {
+                        if (opusDecoderFactory == null) throw new IOException("Opus decoder unavailable");
+                        opusDecoder = opusDecoderFactory.get();
+                    }
+                    opusActive = true;
+                    if (streamMagic != magic) { previous = -1; streamMagic = magic; }
+                    if (previous >= 0) sequenceGaps += (sequence - previous - 1) & 0xffffffffL;
+                    previous = sequence;
+                    byte[] pcm = opusDecoder.decode(payload, expectedFrames);
+                    int actualFrames = pcm.length / 4;
+                    if (actualFrames <= 0) continue;
+                    framesReceived += actualFrames;
+                    Packet packet = new Packet(rate, actualFrames, capturedAt, sequence, pcm);
+                    bestClockOffset = Math.min(bestClockOffset, packet.receivedAt - capturedAt);
+                    if (!queue.offer(packet)) {
+                        if (queue.poll() != null) discarded++;
+                        queue.offer(packet);
+                    }
+                    continue;
+                }
                 if (magic != 0x31415342) throw new IOException("Bad stream header");
                 long sequence = Integer.toUnsignedLong(h.getInt());
                 int rate = h.getInt(), frames = h.getInt();
                 long capturedAt = h.getLong();
-                if (frames == 0 && capturedAt == 0 && rate == 48000) { if(onHeartbeat!=null)onHeartbeat.run(); continue; } // Idle sender heartbeat.
-                if ((rate != 48000 && rate != 44100) || frames < 1 || frames > 8192 || capturedAt < 0) throw new IOException("Unsupported packet format");
-                byte[] pcm = new byte[frames * 4]; input.readFully(pcm);
+                if (frames == 0 && capturedAt == 0 && rate == 48000) {
+                    if (onHeartbeat != null) onHeartbeat.run();
+                    continue; // Idle sender heartbeat.
+                }
+                if ((rate != 48000 && rate != 44100) || frames < 1 || frames > 8192 || capturedAt < 0)
+                    throw new IOException("Unsupported packet format");
+                byte[] pcm = new byte[frames * 4];
+                input.readFully(pcm);
+                if (onHeartbeat != null) onHeartbeat.run();
+                opusActive = false;
+                if (streamMagic != magic) { previous = -1; streamMagic = magic; }
                 if (previous >= 0) sequenceGaps += (sequence - previous - 1) & 0xffffffffL;
                 previous = sequence; framesReceived += frames;
                 Packet packet = new Packet(rate, frames, capturedAt, sequence, pcm);
@@ -103,7 +166,13 @@ final class PcmInbox {
                     queue.offer(packet);
                 }
             }
-        } catch (IOException e) { failure = e; }
+        } catch (IOException e) {
+            failure = e;
+        } finally {
+            if (opusDecoder != null) {
+                try { opusDecoder.close(); } catch (IOException ignored) { }
+            }
+        }
     }
     Packet next() throws IOException, InterruptedException {
         Packet packet = queue.poll(100, TimeUnit.MILLISECONDS);

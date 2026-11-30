@@ -34,6 +34,8 @@ final class NearbyDevices {
     private boolean resolving, phones;
     NearbyDevices(Context context,Runnable changed){displayName=PhoneDisplayName.get(context);settings=new RelaySettings(context);manager=context.getSystemService(NsdManager.class);this.changed=changed;}
     List<Device> snapshot(){return new ArrayList<>(devices.values());}
+    boolean isRunning(boolean phones){return listener!=null&&this.phones==phones;}
+    void ensureStarted(boolean phones){if(!isRunning(phones))start(phones);}
     void start(boolean phones){
         stop();this.phones=phones;final int session=generation;
         discover(session);

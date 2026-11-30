@@ -21,6 +21,7 @@ final class NearbyPhones {
     private var browser: NWBrowser?
     private var results: [NWEndpoint: Seen] = [:]
     private var token = "", pin = ""
+    private var browsingPaused = false
     var onChange: (([Phone]) -> Void)?
 
     init(defaults: UserDefaults = .standard) { self.defaults = defaults }
@@ -102,31 +103,49 @@ final class NearbyPhones {
     func start(token: String, pin: String) {
         queue.async {
             self.token = token; self.pin = pin
-            self.browser?.cancel(); self.results = [:]
-            let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_pairit-phone._tcp", domain: nil), using: .tcp)
-            browser.browseResultsChangedHandler = { [weak self] results, _ in
-                guard let self else { return }
-                // Keep a phone that just vanished for a few seconds: an app re-registering its
-                // advertisement must not make the Connect button flicker.
-                let now = ProcessInfo.processInfo.systemUptime
-                var seen = self.results.filter { now - $0.value.seenAt < 10 }
-                for result in results {
-                    guard case .bonjour(let txt) = result.metadata else { continue }
-                    let tags = Set((txt["c"] ?? "").split(separator: ",").map(String.init))
-                    guard !tags.isEmpty, txt["invite"] == "1" else { continue }
-                    for (endpoint, old) in seen where !old.tags.isDisjoint(with: tags) { seen.removeValue(forKey: endpoint) }
-                    seen[result.endpoint] = Seen(tags: tags, name: txt["name"] ?? "Phone", endpoint: result.endpoint, seenAt: now)
-                }
-                self.results = seen; self.publish()
-                self.queue.asyncAfter(deadline: .now() + 10.5) { [weak self] in self?.expire() }
-            }
-            browser.stateUpdateHandler = { [weak self, weak browser] state in
-                if case .failed = state, let self, let browser, self.browser === browser {
-                    browser.cancel(); self.queue.asyncAfter(deadline: .now() + 3) { self.start(token: self.token, pin: self.pin) }
-                }
-            }
-            self.browser = browser; browser.start(queue: self.queue)
+            guard !self.browsingPaused else { return }
+            self.startBrowserLocked()
         }
+    }
+    /// Pause active mDNS multicast browsing while audio streams and the menu popover is closed
+    /// so macOS AWDL radio scans do not interrupt low-latency audio.
+    func setStreamingActive(_ active: Bool) {
+        queue.async {
+            guard self.browsingPaused != active else { return }
+            self.browsingPaused = active
+            if active {
+                self.browser?.cancel()
+                self.browser = nil
+            } else if !self.token.isEmpty {
+                self.startBrowserLocked()
+            }
+        }
+    }
+    private func startBrowserLocked() {
+        self.browser?.cancel(); self.results = [:]
+        let browser = NWBrowser(for: .bonjourWithTXTRecord(type: "_pairit-phone._tcp", domain: nil), using: .tcp)
+        browser.browseResultsChangedHandler = { [weak self] results, _ in
+            guard let self else { return }
+            // Keep a phone that just vanished for a few seconds: an app re-registering its
+            // advertisement must not make the Connect button flicker.
+            let now = ProcessInfo.processInfo.systemUptime
+            var seen = self.results.filter { now - $0.value.seenAt < 10 }
+            for result in results {
+                guard case .bonjour(let txt) = result.metadata else { continue }
+                let tags = Set((txt["c"] ?? "").split(separator: ",").map(String.init))
+                guard !tags.isEmpty, txt["invite"] == "1" else { continue }
+                for (endpoint, old) in seen where !old.tags.isDisjoint(with: tags) { seen.removeValue(forKey: endpoint) }
+                seen[result.endpoint] = Seen(tags: tags, name: txt["name"] ?? "Phone", endpoint: result.endpoint, seenAt: now)
+            }
+            self.results = seen; self.publish()
+            self.queue.asyncAfter(deadline: .now() + 10.5) { [weak self] in self?.expire() }
+        }
+        browser.stateUpdateHandler = { [weak self, weak browser] state in
+            if case .failed = state, let self, let browser, self.browser === browser, !self.browsingPaused {
+                browser.cancel(); self.queue.asyncAfter(deadline: .now() + 3) { self.start(token: self.token, pin: self.pin) }
+            }
+        }
+        self.browser = browser; browser.start(queue: self.queue)
     }
     private func expire() {
         let now = ProcessInfo.processInfo.systemUptime

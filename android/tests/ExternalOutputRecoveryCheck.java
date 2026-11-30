@@ -47,23 +47,42 @@ public final class ExternalOutputRecoveryCheck {
         if (ExternalOutputRecovery.isLeAudioUuid("0000111e-0000-1000-8000-00805f9b34fb") || ExternalOutputRecovery.isLeAudioUuid(null))
             throw new AssertionError("Non-LE-Audio UUIDs must not match");
 
-        // Bluetooth wake eligibility: requires Auto-reconnect, matching saved pin, non-speaker, local network, and cooldown.
+        // Physical headphone connection wakes regardless of empty/cleared outputRecoveryPin (e.g. after earbud in-ear pause or call),
+        // while respecting Auto-reconnect, pairing, speaker exclusion, bounce guard after manual Disconnect, and failure cooldown.
+        if (!ExternalOutputRecovery.canWakeOnHeadphoneConnect(true, true, false, 20_000L, 0L, 0L))
+            throw new AssertionError("Physical headphone connect must wake even when outputRecoveryPin was cleared by pause/call");
+        if (ExternalOutputRecovery.canWakeOnHeadphoneConnect(false, true, false, 20_000L, 0L, 0L))
+            throw new AssertionError("Disabled auto-reconnect must block headphone-connect wake");
+        if (ExternalOutputRecovery.canWakeOnHeadphoneConnect(true, false, false, 20_000L, 0L, 0L))
+            throw new AssertionError("Unpaired state must block headphone-connect wake");
+        if (ExternalOutputRecovery.canWakeOnHeadphoneConnect(true, true, true, 20_000L, 0L, 0L))
+            throw new AssertionError("Phone speaker selection must block headphone-connect wake");
+        if (ExternalOutputRecovery.canWakeOnHeadphoneConnect(true, true, false, 20_000L, 15_000L, 0L))
+            throw new AssertionError("Recent failed wake must respect cooldown");
+        if (!ExternalOutputRecovery.canWakeOnHeadphoneConnect(true, true, false, 26_000L, 15_000L, 0L))
+            throw new AssertionError("Expired cooldown must allow next headphone-connect wake");
+        if (ExternalOutputRecovery.canWakeOnHeadphoneConnect(true, true, false, 20_000L, 0L, 17_000L))
+            throw new AssertionError("Immediate Bluetooth bounce right after manual Disconnect must not wake");
+        if (!ExternalOutputRecovery.canWakeOnHeadphoneConnect(true, true, false, 25_000L, 0L, 17_000L))
+            throw new AssertionError("Later headphone re-attachment after manual Disconnect must wake");
+
+        // App-reopen monitoring (without a new headphone connection event) still checks savedPin == currentPin.
         if (!ExternalOutputRecovery.wakeAllowed(true, true, "pin-a", "pin-a", false, true, 20_000L, 0L))
-            throw new AssertionError("Eligible background wake on local network must proceed");
+            throw new AssertionError("Eligible app-resume recovery on local network must proceed");
         if (ExternalOutputRecovery.wakeAllowed(true, true, "pin-a", "pin-a", false, false, 20_000L, 0L))
-            throw new AssertionError("Away from local Wi-Fi/LAN must block background wake");
+            throw new AssertionError("Away from local Wi-Fi/LAN must block Wi-Fi app-resume recovery");
         if (ExternalOutputRecovery.wakeAllowed(true, true, "pin-a", "pin-a", false, true, 25_000L, 20_000L))
             throw new AssertionError("Recent failed wake probe must respect cooldown");
         if (!ExternalOutputRecovery.wakeAllowed(true, true, "pin-a", "pin-a", false, true, 35_000L, 20_000L))
-            throw new AssertionError("Expired cooldown must allow next Bluetooth wake");
+            throw new AssertionError("Expired cooldown must allow next wake");
         if (ExternalOutputRecovery.shouldWakeOnBluetooth(false, true, "pin-a", "pin-a", false))
             throw new AssertionError("Disabled auto-reconnect must block wake");
         if (ExternalOutputRecovery.shouldWakeOnBluetooth(true, false, "pin-a", "pin-a", false))
             throw new AssertionError("Unpaired state must block wake");
         if (ExternalOutputRecovery.shouldWakeOnBluetooth(true, true, "", "pin-a", false))
-            throw new AssertionError("Explicitly stopped/paused session (empty pin) must block wake");
+            throw new AssertionError("Explicitly stopped/paused session (empty pin) must not auto-start merely on UI resume");
         if (ExternalOutputRecovery.shouldWakeOnBluetooth(true, true, "pin-old", "pin-new", false))
-            throw new AssertionError("Different paired computer must block wake");
+            throw new AssertionError("Different paired computer must block app-resume recovery");
         if (ExternalOutputRecovery.shouldWakeOnBluetooth(true, true, "pin-a", "pin-a", true))
             throw new AssertionError("Phone speaker selection must block Bluetooth wake");
 

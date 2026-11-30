@@ -7,11 +7,19 @@ import android.util.Log;
 
 /** Apply the live-stream buffer policy after Android has selected the real output. */
 final class PlaybackBuffer {
-    // App scheduling headroom, separate from network jitter and Bluetooth delay.
-    static final int TARGET_MS = 120;
+    // Hardware AudioTrack headroom so GC or scheduler jitter cannot underrun the track while frames are queued.
+    static final int TARGET_MS = 220;
     private int deviceId = -1, acceptedSize = -1, acceptedThreshold = -1;
     private long nextCheck;
     int adjustments;
+
+    /** Seed initial route state when newTrack() already configured the target buffer so Packet #1 never double-flushes. */
+    void seedInitial(AudioTrack track, int initialDeviceId) {
+        deviceId = initialDeviceId;
+        acceptedSize = track.getBufferSizeInFrames();
+        acceptedThreshold = startThreshold(track);
+        nextCheck = System.nanoTime() + 250_000_000L;
+    }
 
     boolean configure(AudioTrack track, AudioDeviceInfo route, int rate) {
         long now = System.nanoTime();
