@@ -180,15 +180,17 @@ final class BluetoothRelayClient: NSObject, CBCentralManagerDelegate, CBPeripher
     }
 
     func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
-        guard !closed else { return }
-        if eventCode.contains(.errorOccurred) || eventCode.contains(.endEncountered) {
-            close(); return
-        }
-        if aStream === input && eventCode.contains(.hasBytesAvailable) {
-            readFromRadio()
-        }
-        if aStream === output && eventCode.contains(.hasSpaceAvailable) {
-            flushToRadio()
+        autoreleasepool {
+            guard !closed else { return }
+            if eventCode.contains(.errorOccurred) || eventCode.contains(.endEncountered) {
+                close(); return
+            }
+            if aStream === input && eventCode.contains(.hasBytesAvailable) {
+                readFromRadio()
+            }
+            if aStream === output && eventCode.contains(.hasSpaceAvailable) {
+                flushToRadio()
+            }
         }
     }
 
@@ -237,7 +239,7 @@ final class BluetoothRelayClient: NSObject, CBCentralManagerDelegate, CBPeripher
                 guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return -1 }
                 return output.write(base, maxLength: outgoing.count)
             }
-            if written > 0 { outgoing.removeFirst(written) }
+            if written > 0 { outgoing.consumePrefix(written) }
             else if written < 0 { close(); return }
             else { break }
         }
@@ -283,7 +285,7 @@ final class BluetoothRelayClient: NSObject, CBCentralManagerDelegate, CBPeripher
                 self.input = nil
                 self.output = nil
                 self.channel = nil
-                self.outgoing.removeAll()
+                self.outgoing = Data()
             }
         }
     }
@@ -323,7 +325,9 @@ private final class BluetoothClientRunLoop {
 
     func perform(_ block: @escaping () -> Void) {
         guard let rl = runLoop else { return }
-        CFRunLoopPerformBlock(rl.getCFRunLoop(), CFRunLoopMode.commonModes.rawValue, block)
+        CFRunLoopPerformBlock(rl.getCFRunLoop(), CFRunLoopMode.commonModes.rawValue) {
+            autoreleasepool { block() }
+        }
         CFRunLoopWakeUp(rl.getCFRunLoop())
     }
 }

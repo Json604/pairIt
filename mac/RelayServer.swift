@@ -566,176 +566,181 @@ final class RelayServer {
             return heartbeat
         }
 
-        while true {
-            lock.lock(); let ending = stopped, source = computerOutput ? nil : capture; lock.unlock()
-            if ending { return }
-            let currentSourceID = source.map(ObjectIdentifier.init)
-            if currentSourceID != lastSourceID {
-                lastSourceID = currentSourceID
-                opusMuteOnly?.reset()
-                opusAttenuated?.reset()
-            }
-            var packet = source?.nextPacket()
-            let now = ProcessInfo.processInfo.systemUptime
-            if packet == nil {
-                if now - lastPacket >= 1 {
-                    packet = makeHeartbeat()
-                } else {
-                    if now - lastIdleCheck >= 0.2 {
-                        lastIdleCheck = now
-                        lock.lock()
-                        if source == nil || (!computerOutput && capture === source) {
-                            let quietDuration = now - lastAudibleAt
-                            if quietDuration >= 0.75 { onsetArmed = true }
-                            if quietDuration >= 1.5 || (mediaPausedBy != nil && now - mediaPausedAt >= 0.45 && quietDuration >= 0.35) {
-                                pausedOfferArmed = true
+        var shouldStop = false
+        while !shouldStop {
+            var sleepAfterIteration = false
+            autoreleasepool {
+                lock.lock(); let ending = stopped, source = computerOutput ? nil : capture; lock.unlock()
+                if ending { shouldStop = true; return }
+                let currentSourceID = source.map(ObjectIdentifier.init)
+                if currentSourceID != lastSourceID {
+                    lastSourceID = currentSourceID
+                    opusMuteOnly?.reset()
+                    opusAttenuated?.reset()
+                }
+                var packet = source?.nextPacket()
+                let now = ProcessInfo.processInfo.systemUptime
+                if packet == nil {
+                    if now - lastPacket >= 1 {
+                        packet = makeHeartbeat()
+                    } else {
+                        if now - lastIdleCheck >= 0.2 {
+                            lastIdleCheck = now
+                            lock.lock()
+                            if source == nil || (!computerOutput && capture === source) {
+                                let quietDuration = now - lastAudibleAt
+                                if quietDuration >= 0.75 { onsetArmed = true }
+                                if quietDuration >= 1.5 || (mediaPausedBy != nil && now - mediaPausedAt >= 0.45 && quietDuration >= 0.35) {
+                                    pausedOfferArmed = true
+                                }
+                                if macPlaying, quietDuration >= 0.6 {
+                                    macPlaying = false
+                                    for peer in peers.values where peer.authenticated && peer.player1 { peer.enqueueControl(Self.playerState(false)) }
+                                }
+                                if quietDuration >= 0.35 { audibleRunStart = nil }
+                                onsetAt = nil
                             }
-                            if macPlaying, quietDuration >= 0.6 {
-                                macPlaying = false
-                                for peer in peers.values where peer.authenticated && peer.player1 { peer.enqueueControl(Self.playerState(false)) }
-                            }
-                            if quietDuration >= 0.35 { audibleRunStart = nil }
-                            onsetAt = nil
+                            lock.unlock()
                         }
-                        lock.unlock()
-                    }
-                    usleep(1000)
-                    continue
-                }
-            }
-            guard let packet else { usleep(1000); continue }
-            lastPacket = now
-            let isHeartbeat = packet.count <= 24
-            if isHeartbeat {
-                opusMuteOnly?.reset()
-                opusAttenuated?.reset()
-            }
-            lock.lock()
-            let valid = source == nil || (!computerOutput && capture === source)
-            // Serialize selection + bounded enqueue against PARK/clear. The socket
-            // writer never runs under this lock; parked packets cannot be queued late.
-            if valid {
-                // Evaluate elapsed silence BEFORE branching on `audible` so a CoreAudio tap
-                // that halted IO during a video pause still arms `pausedOfferArmed` on Packet #1.
-                let quietDuration = now - lastAudibleAt
-                if quietDuration >= 0.75 { onsetArmed = true }
-                if quietDuration >= 1.5 || (mediaPausedBy != nil && now - mediaPausedAt >= 0.45 && quietDuration >= 0.35) {
-                    pausedOfferArmed = true
-                }
-                if quietDuration >= 0.35 { audibleRunStart = nil }
-
-                let audible = packet.count > 24 && packet.withUnsafeBytes { raw in
-                    stride(from: 24, to: packet.count - 1, by: 2).contains {
-                        abs(Int(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $0, as: Int16.self)))) > 90
+                        sleepAfterIteration = true
+                        return
                     }
                 }
-                if !audible {
-                    if macPlaying, quietDuration >= 0.6 {
-                        macPlaying = false
-                        for peer in peers.values where peer.authenticated && peer.player1 { peer.enqueueControl(Self.playerState(false)) }
-                    }
-                    onsetAt = nil
-                } else {
-                    // Sustained sound after our media pause means the user resumed the
-                    // player on the Mac; a later phone resume must not toggle it off.
-                    if audibleRunStart == nil { audibleRunStart = now }
-                    if mediaPausedBy != nil,
-                       let runStart = audibleRunStart,
-                       (now - mediaPausedAt > 2 || runStart > mediaPausedAt + 0.35),
-                       now - runStart >= 0.35 {
-                        mediaPausedBy = nil
-                    }
-                    if !macPlaying {
-                        macPlaying = true
-                        for peer in peers.values where peer.authenticated && peer.player1 { peer.enqueueControl(Self.playerState(true)) }
-                    }
-                    // Sustained new sound (play/next/previous on the Mac itself) resumes a phone
-                    // the listener paused. Short sounds such as notification dings do not.
-                    if pausedOfferArmed, now - (audibleRunStart ?? now) >= 0.22 {
-                        for peer in peers.values where peer.authenticated && peer.player1 && peer.parked && peer.parkReason == "PAUSE" {
-                            peer.resumeOffered = true; log("MEDIA Mac started playing; offering resume to \(peer.displayName)")
-                        }
-                        pausedOfferArmed = false
-                    }
-                    if onsetArmed {
-                        if onsetAt == nil { onsetAt = now }
-                        if now - (onsetAt ?? now) >= 0.08 {
-                            for peer in peers.values where peer.authenticated && peer.parked && peer.phoneInterrupted {
-                                peer.resumeOffered = true
-                            }
-                            onsetArmed = false; onsetAt = nil
-                        }
-                    }
-                    lastAudibleAt = now
-                }
-            }
-            if valid, let source, now - lastVolumeCheck >= 0.05, let volume = source.computerVolume {
-                lastVolumeCheck = now; observeVolume(volume)
-            }
-            if valid {
+                guard let packet else { sleepAfterIteration = true; return }
+                lastPacket = now
+                let isHeartbeat = packet.count <= 24
                 if isHeartbeat {
-                    lastParkedHeartbeat = now
-                    for peer in peers.values where peer.authenticated && !peer.released && (peer.active || peer.parked || source == nil) {
-                        peer.enqueueControl(packet)
+                    opusMuteOnly?.reset()
+                    opusAttenuated?.reset()
+                }
+                lock.lock()
+                let valid = source == nil || (!computerOutput && capture === source)
+                // Serialize selection + bounded enqueue against PARK/clear. The socket
+                // writer never runs under this lock; parked packets cannot be queued late.
+                if valid {
+                    // Evaluate elapsed silence BEFORE branching on `audible` so a CoreAudio tap
+                    // that halted IO during a video pause still arms `pausedOfferArmed` on Packet #1.
+                    let quietDuration = now - lastAudibleAt
+                    if quietDuration >= 0.75 { onsetArmed = true }
+                    if quietDuration >= 1.5 || (mediaPausedBy != nil && now - mediaPausedAt >= 0.45 && quietDuration >= 0.35) {
+                        pausedOfferArmed = true
                     }
-                } else {
-                    if now - lastParkedHeartbeat >= 1.0 {
-                        lastParkedHeartbeat = now
-                        let hb = makeHeartbeat()
-                        for peer in peers.values where peer.authenticated && !peer.released && peer.parked {
-                            peer.enqueueControl(hb)
+                    if quietDuration >= 0.35 { audibleRunStart = nil }
+
+                    let audible = packet.count > 24 && packet.withUnsafeBytes { raw in
+                        stride(from: 24, to: packet.count - 1, by: 2).contains {
+                            abs(Int(Int16(littleEndian: raw.loadUnaligned(fromByteOffset: $0, as: Int16.self)))) > 90
                         }
                     }
-                    // Volume-controlled phones receive full-scale audio (mute still applies);
-                    // older phones keep the Mac volume applied to their audio.
-                    let volume = source?.computerVolume
-                    var attenuatedPcm: Data?, muteOnlyPcm: Data?
-                    var attenuatedOpus: [Data]?, muteOnlyOpus: [Data]?
-                    let activePeers = peers.values.filter { $0.authenticated && ($0.active || source == nil) }
-                    let needsMuteOnlyOpus = activePeers.contains { $0.opus1 && $0.volume2 }
-                    let needsAttenuatedOpus = activePeers.contains { $0.opus1 && !$0.volume2 }
-
-                    func getMuteOnlyPcm() -> Data {
-                        if let muteOnlyPcm { return muteOnlyPcm }
-                        guard let volume else { muteOnlyPcm = packet; return packet }
-                        var copy = packet
-                        ComputerVolume(level: 1, muted: volume.muted).apply(to: &copy)
-                        muteOnlyPcm = copy
-                        return copy
+                    if !audible {
+                        if macPlaying, quietDuration >= 0.6 {
+                            macPlaying = false
+                            for peer in peers.values where peer.authenticated && peer.player1 { peer.enqueueControl(Self.playerState(false)) }
+                        }
+                        onsetAt = nil
+                    } else {
+                        // Sustained sound after our media pause means the user resumed the
+                        // player on the Mac; a later phone resume must not toggle it off.
+                        if audibleRunStart == nil { audibleRunStart = now }
+                        if mediaPausedBy != nil,
+                           let runStart = audibleRunStart,
+                           (now - mediaPausedAt > 2 || runStart > mediaPausedAt + 0.35),
+                           now - runStart >= 0.35 {
+                            mediaPausedBy = nil
+                        }
+                        if !macPlaying {
+                            macPlaying = true
+                            for peer in peers.values where peer.authenticated && peer.player1 { peer.enqueueControl(Self.playerState(true)) }
+                        }
+                        // Sustained new sound (play/next/previous on the Mac itself) resumes a phone
+                        // the listener paused. Short sounds such as notification dings do not.
+                        if pausedOfferArmed, now - (audibleRunStart ?? now) >= 0.22 {
+                            for peer in peers.values where peer.authenticated && peer.player1 && peer.parked && peer.parkReason == "PAUSE" {
+                                peer.resumeOffered = true; log("MEDIA Mac started playing; offering resume to \(peer.displayName)")
+                            }
+                            pausedOfferArmed = false
+                        }
+                        if onsetArmed {
+                            if onsetAt == nil { onsetAt = now }
+                            if now - (onsetAt ?? now) >= 0.08 {
+                                for peer in peers.values where peer.authenticated && peer.parked && peer.phoneInterrupted {
+                                    peer.resumeOffered = true
+                                }
+                                onsetArmed = false; onsetAt = nil
+                            }
+                        }
+                        lastAudibleAt = now
                     }
+                }
+                if valid, let source, now - lastVolumeCheck >= 0.05, let volume = source.computerVolume {
+                    lastVolumeCheck = now; observeVolume(volume)
+                }
+                if valid {
+                    if isHeartbeat {
+                        lastParkedHeartbeat = now
+                        for peer in peers.values where peer.authenticated && !peer.released && (peer.active || peer.parked || source == nil) {
+                            peer.enqueueControl(packet)
+                        }
+                    } else {
+                        if now - lastParkedHeartbeat >= 1.0 {
+                            lastParkedHeartbeat = now
+                            let hb = makeHeartbeat()
+                            for peer in peers.values where peer.authenticated && !peer.released && peer.parked {
+                                peer.enqueueControl(hb)
+                            }
+                        }
+                        // Volume-controlled phones receive full-scale audio (mute still applies);
+                        // older phones keep the Mac volume applied to their audio.
+                        let volume = source?.computerVolume
+                        var attenuatedPcm: Data?, muteOnlyPcm: Data?
+                        var attenuatedOpus: [Data]?, muteOnlyOpus: [Data]?
+                        let activePeers = peers.values.filter { $0.authenticated && ($0.active || source == nil) }
+                        let needsMuteOnlyOpus = activePeers.contains { $0.opus1 && $0.volume2 }
+                        let needsAttenuatedOpus = activePeers.contains { $0.opus1 && !$0.volume2 }
 
-                    func getAttenuatedPcm() -> Data {
-                        if let attenuatedPcm { return attenuatedPcm }
-                        guard let volume else { attenuatedPcm = packet; return packet }
-                        var copy = packet
-                        volume.apply(to: &copy)
-                        attenuatedPcm = copy
-                        return copy
-                    }
+                        func getMuteOnlyPcm() -> Data {
+                            if let muteOnlyPcm { return muteOnlyPcm }
+                            guard let volume else { muteOnlyPcm = packet; return packet }
+                            var copy = packet
+                            ComputerVolume(level: 1, muted: volume.muted).apply(to: &copy)
+                            muteOnlyPcm = copy
+                            return copy
+                        }
 
-                    if needsMuteOnlyOpus {
-                        if opusMuteOnly == nil { opusMuteOnly = OpusEncoder48k() }
-                        muteOnlyOpus = opusMuteOnly?.pushPcmPacket(getMuteOnlyPcm())
-                    }
-                    if needsAttenuatedOpus {
-                        if opusAttenuated == nil { opusAttenuated = OpusEncoder48k() }
-                        attenuatedOpus = opusAttenuated?.pushPcmPacket(getAttenuatedPcm())
-                    }
+                        func getAttenuatedPcm() -> Data {
+                            if let attenuatedPcm { return attenuatedPcm }
+                            guard let volume else { attenuatedPcm = packet; return packet }
+                            var copy = packet
+                            volume.apply(to: &copy)
+                            attenuatedPcm = copy
+                            return copy
+                        }
 
-                    let packetRate = packet.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)) }
-                    for peer in activePeers {
-                        if peer.opus1 && packetRate == OpusWire.sampleRate {
-                            let frames = peer.volume2 ? (muteOnlyOpus ?? []) : (attenuatedOpus ?? [])
-                            for opusFrame in frames { peer.enqueueAudio(opusFrame) }
-                        } else if peer.volume2 {
-                            peer.enqueueAudio(getMuteOnlyPcm())
-                        } else {
-                            peer.enqueueAudio(getAttenuatedPcm())
+                        if needsMuteOnlyOpus {
+                            if opusMuteOnly == nil { opusMuteOnly = OpusEncoder48k() }
+                            muteOnlyOpus = opusMuteOnly?.pushPcmPacket(getMuteOnlyPcm())
+                        }
+                        if needsAttenuatedOpus {
+                            if opusAttenuated == nil { opusAttenuated = OpusEncoder48k() }
+                            attenuatedOpus = opusAttenuated?.pushPcmPacket(getAttenuatedPcm())
+                        }
+
+                        let packetRate = packet.withUnsafeBytes { UInt32(littleEndian: $0.loadUnaligned(fromByteOffset: 8, as: UInt32.self)) }
+                        for peer in activePeers {
+                            if peer.opus1 && packetRate == OpusWire.sampleRate {
+                                let frames = peer.volume2 ? (muteOnlyOpus ?? []) : (attenuatedOpus ?? [])
+                                for opusFrame in frames { peer.enqueueAudio(opusFrame) }
+                            } else if peer.volume2 {
+                                peer.enqueueAudio(getMuteOnlyPcm())
+                            } else {
+                                peer.enqueueAudio(getAttenuatedPcm())
+                            }
                         }
                     }
                 }
+                lock.unlock()
             }
-            lock.unlock()
+            if sleepAfterIteration && !shouldStop { usleep(1000) }
         }
     }
     /// Reservation excludes both existing and in-flight capture startup.
@@ -855,7 +860,7 @@ private final class RelayPeer {
     }
     func clear() {
         queueLock.lock()
-        audioPending.removeAll(keepingCapacity: true)
+        audioPending.removeAll()
         audioBytes = 0
         queueLock.unlock()
     }
@@ -916,37 +921,43 @@ private final class RelayPeer {
         setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         let acceptedAt = ProcessInfo.processInfo.systemUptime
         var commands = Data(), lastControl = acceptedAt
-        while true {
-            queueLock.lock(); let done = ending; queueLock.unlock()
-            let now = ProcessInfo.processInfo.systemUptime
-            if done || now - lastControl > 14 || (!authenticated && now - acceptedAt > 4) { return }
-            var probe = pollfd(fd: socket, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
-            if poll(&probe, 1, 0) > 0 {
-                if probe.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 { return }
-                if probe.revents & Int16(POLLIN) != 0 {
-                    var input = [UInt8](repeating: 0, count: 4096)
-                    let count = recv(socket, &input, input.count, MSG_DONTWAIT)
-                    if count <= 0 { return }; lastControl = ProcessInfo.processInfo.systemUptime
-                    commands.append(contentsOf: input.prefix(count))
-                    if commands.count > 16384 { return }
-                    while let newline = commands.firstIndex(of: 10) {
-                        guard newline - commands.startIndex <= 4096 else { return }
-                        let line = String(decoding: commands.prefix(upTo: newline), as: UTF8.self)
-                        commands.removeSubrange(...newline); onControl?(line)
+        var finished = false
+        while !finished {
+            var idle = false
+            autoreleasepool {
+                queueLock.lock(); let done = ending; queueLock.unlock()
+                let now = ProcessInfo.processInfo.systemUptime
+                if done || now - lastControl > 14 || (!authenticated && now - acceptedAt > 4) { finished = true; return }
+                var probe = pollfd(fd: socket, events: Int16(POLLIN | POLLHUP | POLLERR), revents: 0)
+                if poll(&probe, 1, 0) > 0 {
+                    if probe.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0 { finished = true; return }
+                    if probe.revents & Int16(POLLIN) != 0 {
+                        var input = [UInt8](repeating: 0, count: 4096)
+                        let count = recv(socket, &input, input.count, MSG_DONTWAIT)
+                        if count <= 0 { finished = true; return }; lastControl = ProcessInfo.processInfo.systemUptime
+                        commands.append(contentsOf: input.prefix(count))
+                        if commands.count > 16384 { finished = true; return }
+                        while let newline = commands.firstIndex(of: 10) {
+                            let lineBytes = newline - commands.startIndex
+                            guard lineBytes <= 4096 else { finished = true; return }
+                            let line = String(decoding: commands.prefix(upTo: newline), as: UTF8.self)
+                            commands.consumePrefix(lineBytes + 1); onControl?(line)
+                        }
+                        if commands.count > 4096 { finished = true; return }
                     }
-                    if commands.count > 4096 { return }
                 }
-            }
-            guard let data = next() else { usleep(1000); continue }
-            let success = data.withUnsafeBytes { raw -> Bool in
-                var offset = 0
-                while offset < raw.count {
-                    let count = send(socket, raw.baseAddress!.advanced(by: offset), raw.count - offset, 0)
-                    if count <= 0 { return false }; offset += count
+                guard let data = next() else { idle = true; return }
+                let success = data.withUnsafeBytes { raw -> Bool in
+                    var offset = 0
+                    while offset < raw.count {
+                        let count = send(socket, raw.baseAddress!.advanced(by: offset), raw.count - offset, 0)
+                        if count <= 0 { return false }; offset += count
+                    }
+                    return true
                 }
-                return true
+                if !success { finished = true }
             }
-            if !success { return }
+            if idle && !finished { usleep(1000) }
         }
     }
 }

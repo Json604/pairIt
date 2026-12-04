@@ -6,7 +6,55 @@ enum RelayInstallation { static let identifier = String(repeating: "a", count: 3
 enum RelayPlaybackMode { case reliable, interactive }
 
 @main struct ReceiverHandoffHarness {
+    private static func currentFootprintBytes() -> UInt64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<natural_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? info.phys_footprint : 0
+    }
+
+    private static func verifyStreamBufferCompaction() {
+        let baseline = currentFootprintBytes()
+        var partial = Data(repeating: 0x5A, count: 128)
+        let chunk = Data(repeating: 0xA5, count: 1024)
+        // Stream 100 MB through a Data accumulator that never empties (128-byte remainder)
+        // and 100 MB that empties every iteration; without consumePrefix, phys_footprint grows >195 MB.
+        for _ in 0..<100_000 {
+            partial.append(chunk)
+            while partial.count >= 3840 { partial.consumePrefix(3840) }
+        }
+        precondition(partial.startIndex < 16_384, "Data.consumePrefix must compact non-empty stream buffers")
+        var exact = Data()
+        for _ in 0..<100_000 {
+            exact.append(chunk)
+            exact.consumePrefix(exact.count)
+        }
+        precondition(exact.isEmpty && exact.startIndex == 0, "Data.consumePrefix must reset startIndex when emptied")
+        if let encoder = OpusEncoder48k() {
+            var pcmPacket = Data(count: 24 + 1024)
+            pcmPacket.withUnsafeMutableBytes { raw in
+                raw.storeBytes(of: UInt32(0x31415342).littleEndian, toByteOffset: 0, as: UInt32.self)
+                raw.storeBytes(of: UInt32(48_000).littleEndian, toByteOffset: 8, as: UInt32.self)
+                raw.storeBytes(of: UInt32(256).littleEndian, toByteOffset: 12, as: UInt32.self)
+            }
+            for i in 0..<4_000 {
+                _ = encoder.pushPcmPacket(pcmPacket)
+                if i == 2_000 { encoder.reset() }
+            }
+        }
+        let after = currentFootprintBytes()
+        if baseline > 0 && after > baseline {
+            precondition(after - baseline < 24 * 1_048_576,
+                         "Stream buffer compaction leaked \((after - baseline) / 1_048_576) MB")
+        }
+    }
+
     static func main() throws {
+        verifyStreamBufferCompaction()
         let boundaryPacket = RelayPacket(sequence: 0, rate: 48000, frames: 1, capturedAt: .max, pcm: Data(count: 4))
         precondition(boundaryPacket.localCaptureSeconds(clockOffset: 1).isFinite,
                      "Untrusted timestamp adjustment must not overflow before stale-packet rejection")

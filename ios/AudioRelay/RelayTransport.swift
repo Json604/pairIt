@@ -205,7 +205,7 @@ final class RelayTransport {
         pathMonitor?.cancel(); pathMonitor = nil
         bluetoothClient?.close(); bluetoothClient = nil; usingBluetooth = false
         opusDecoder = nil
-        let old = connection; connection = nil; old?.cancel(); bytes.removeAll()
+        let old = connection; connection = nil; old?.cancel(); bytes = Data()
         let completed = stopCompletion; stopCompletion = nil; completed?()
     }
     func park(_ reason: String) { setIntent(reason) }
@@ -278,7 +278,7 @@ final class RelayTransport {
     private func connect() {
         guard running else { return }
         onState?(connections == 0 ? "Connecting to your computer" : "Reconnecting to your computer")
-        clockSamples = 0; bestRTT = .max; clockWindow = 0; pingCount = 0; bytes.removeAll()
+        clockSamples = 0; bestRTT = .max; clockWindow = 0; pingCount = 0; bytes = Data()
         opusDecoder?.reset()
         bluetoothClient?.close(); bluetoothClient = nil; usingBluetooth = false
         onPresentationTarget?(0, 0, 0)
@@ -354,7 +354,7 @@ final class RelayTransport {
         }
         bluetoothClient?.close(); bluetoothClient = nil; usingBluetooth = false
         let old = connection; connection = nil; old?.cancel(); timer?.cancel(); timer = nil
-        bytes.removeAll(); onReset?(); onState?("Reconnecting to your computer")
+        bytes = Data(); onReset?(); onState?("Reconnecting to your computer")
         retry += 1; retryTicket += 1; let ticket = retryTicket
         queue.asyncAfter(deadline: .now() + min(4, 0.5 * Double(retry))) { [weak self] in
             guard let self, self.running, self.retryTicket == ticket else { return }; self.connect()
@@ -402,7 +402,7 @@ final class RelayTransport {
                 let target: UInt32 = integer(at: 4)
                 let listeners: UInt32 = integer(at: 8), capable: UInt32 = integer(at: 12)
                 guard target <= 2000, listeners <= 4, capable <= listeners else { return false }
-                bytes.removeFirst(24); onPresentationTarget?(Int(target), Int(listeners), Int(capable)); continue
+                bytes.consumePrefix(24); onPresentationTarget?(Int(target), Int(listeners), Int(capable)); continue
             }
             if magic == 0x31455342 {
                 let code: UInt32 = integer(at: 4)
@@ -412,12 +412,12 @@ final class RelayTransport {
             if magic == 0x33435342 {
                 let value: UInt32 = integer(at: 4)
                 guard let volume = ComputerVolume(wireValue: value) else { return false }
-                onComputerVolume?(volume); bytes.removeFirst(24); continue
+                onComputerVolume?(volume); bytes.consumePrefix(24); continue
             }
             if magic == 0x32435342 {
                 let command: UInt32 = integer(at: 4)
                 let request = claimDesktopCommand(command)
-                bytes.removeFirst(24)
+                bytes.consumePrefix(24)
                 switch request {
                 case .disconnect: onDesktopDisconnect?()
                 case .resume: onDesktopPlayback?(true)
@@ -430,13 +430,13 @@ final class RelayTransport {
                 // Sent only after STATS PLAYER1: bit 0 means the computer is producing sound.
                 let state: UInt32 = integer(at: 4)
                 guard state <= 1 else { return false }
-                bytes.removeFirst(24); onPlayerState?(state == 1); continue
+                bytes.consumePrefix(24); onPlayerState?(state == 1); continue
             }
             if magic == 0x35435342 {
                 // Sent only after STATS VOLUME2: set this phone's own media volume.
                 let level: UInt32 = integer(at: 4)
                 guard level <= 1000 else { return false }
-                bytes.removeFirst(24); onPhoneVolumeRequest?(Int(level)); continue
+                bytes.consumePrefix(24); onPhoneVolumeRequest?(Int(level)); continue
             }
             if magic == 0x31435342 {
                 let status: UInt32 = integer(at: 4)
@@ -448,7 +448,7 @@ final class RelayTransport {
                     clockSamples += 1
                 }
                 lastTrafficAt = RelayClock.nanoseconds
-                bytes.removeFirst(24); acceptControl(status, echoedPing: sent); continue
+                bytes.consumePrefix(24); acceptControl(status, echoedPing: sent); continue
             }
             if magic == 0x32415342 {
                 let sequence: UInt32 = integer(at: 4), rate: UInt32 = integer(at: 8)
@@ -459,7 +459,7 @@ final class RelayTransport {
                 let length = 24 + Int(payloadBytes)
                 guard bytes.count >= length else { return true }
                 let opusPayload = Data(bytes.dropFirst(24).prefix(Int(payloadBytes)))
-                bytes.removeFirst(length)
+                bytes.consumePrefix(length)
                 if opusDecoder == nil { opusDecoder = OpusDecoder48k() }
                 if let pcm = opusDecoder?.decode(opusPayload, expectedFrames: Int(expectedFrames)), !pcm.isEmpty {
                     let decodedFrames = UInt32(pcm.count / 4)
@@ -474,11 +474,11 @@ final class RelayTransport {
             guard magic == 0x31415342 else { return false }
             let sequence: UInt32 = integer(at: 4), rate: UInt32 = integer(at: 8), frames: UInt32 = integer(at: 12)
             let captured: UInt64 = integer(at: 16)
-            if frames == 0 && captured == 0 && rate == 48000 { lastTrafficAt = RelayClock.nanoseconds; bytes.removeFirst(24); continue }
+            if frames == 0 && captured == 0 && rate == 48000 { lastTrafficAt = RelayClock.nanoseconds; bytes.consumePrefix(24); continue }
             guard (rate == 48000 || rate == 44100), frames > 0, frames <= 8192, captured <= UInt64(Int64.max) else { return false }
             let length = 24 + Int(frames) * 4
             guard bytes.count >= length else { return true }
-            let pcm = Data(bytes.dropFirst(24).prefix(Int(frames) * 4)); bytes.removeFirst(length)
+            let pcm = Data(bytes.dropFirst(24).prefix(Int(frames) * 4)); bytes.consumePrefix(length)
             if clockSamples >= 3, intent == "RESUME", capabilitiesKnown, requestedComputerOutput != true, controlStatus & 192 != 192,
                controlStatus & 1 == 0 || (controlStatus >> 8 == intentToken && controlStatus & 4 == 0) {
                 lastTrafficAt = RelayClock.nanoseconds

@@ -472,7 +472,9 @@ private final class BluetoothStreamRunLoop {
 
     func perform(_ block: @escaping () -> Void) {
         guard let rl = runLoop else { return }
-        CFRunLoopPerformBlock(rl.getCFRunLoop(), CFRunLoopMode.commonModes.rawValue, block)
+        CFRunLoopPerformBlock(rl.getCFRunLoop(), CFRunLoopMode.commonModes.rawValue) {
+            autoreleasepool { block() }
+        }
         CFRunLoopWakeUp(rl.getCFRunLoop())
     }
 }
@@ -543,16 +545,18 @@ private final class BluetoothChannelBridge: NSObject, StreamDelegate {
     }
 
     func stream(_ aStream: Stream, handle eventCode: Stream.Event) {
-        guard !closed else { return }
-        if eventCode.contains(.errorOccurred) || eventCode.contains(.endEncountered) {
-            closeOnStreamThread()
-            return
-        }
-        if aStream === input && eventCode.contains(.hasBytesAvailable) {
-            readAvailableInput()
-        }
-        if aStream === output && eventCode.contains(.hasSpaceAvailable) {
-            flushOutgoing()
+        autoreleasepool {
+            guard !closed else { return }
+            if eventCode.contains(.errorOccurred) || eventCode.contains(.endEncountered) {
+                closeOnStreamThread()
+                return
+            }
+            if aStream === input && eventCode.contains(.hasBytesAvailable) {
+                readAvailableInput()
+            }
+            if aStream === output && eventCode.contains(.hasSpaceAvailable) {
+                flushOutgoing()
+            }
         }
     }
 
@@ -621,7 +625,7 @@ private final class BluetoothChannelBridge: NSObject, StreamDelegate {
                 return output.write(base, maxLength: outgoing.count)
             }
             if written > 0 {
-                outgoing.removeFirst(written)
+                outgoing.consumePrefix(written)
             } else if written < 0 {
                 closeOnStreamThread()
                 return
@@ -656,7 +660,7 @@ private final class BluetoothChannelBridge: NSObject, StreamDelegate {
         input = nil
         output = nil
         channel = nil
-        outgoing.removeAll()
+        outgoing = Data()
         gateway?.cancel()
         gateway = nil
         onClosed(id)

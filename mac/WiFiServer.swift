@@ -342,7 +342,7 @@ private final class WiFiPeer {
                     }
                     guard nonce.count == 64, nonce.allSatisfy({ "0123456789abcdef".contains($0) }),
                           self.prefix.count == line.count + 1 else { self.stop(); return }
-                    self.prefix.removeAll(); self.pairingRequestPending = true
+                    self.prefix = Data(); self.pairingRequestPending = true
                     self.lastActivity = ProcessInfo.processInfo.systemUptime
                     // Cancel approval if the requester disconnects or sends extra data.
                     self.connection.receive(minimumIncompleteLength: 1, maximumLength: 1) { [weak self] _, _, _, _ in self?.stop() }
@@ -369,7 +369,8 @@ private final class WiFiPeer {
                 var difference = UInt8(supplied.count == expected.count ? 0 : 1)
                 if supplied.count == expected.count { for (a, b) in zip(supplied, expected) { difference |= a ^ b } }
                 guard difference == 0 else { self.stop(); return }
-                self.prefix.removeSubrange(...newline)
+                let consumed = newline - self.prefix.startIndex + 1
+                self.prefix.consumePrefix(consumed)
                 self.authenticated = true; self.lastActivity = ProcessInfo.processInfo.systemUptime
                 if let wanted {
                     // Authenticated by the pairing token: answer whether this Mac asked.
@@ -442,7 +443,7 @@ private final class WiFiPeer {
         guard prefix.count >= length else { readMicrophone(maximum: length - prefix.count); return }
         lastActivity = ProcessInfo.processInfo.systemUptime
         if header.3 == 0 {
-            prefix.removeAll()
+            prefix = Data()
             microphone.close { [weak self] in
                 guard let self, !self.closed else { return }
                 self.microphone = nil; self.isMicrophone = false
@@ -451,7 +452,7 @@ private final class WiFiPeer {
             return
         }
         let pcm = Data(prefix.dropFirst(16).prefix(Int(header.3) * 2))
-        prefix.removeFirst(length)
+        prefix.consumePrefix(length)
         // Do not read or enqueue another packet until the sink operation completes.
         // A slow endpoint applies TCP backpressure; it cannot grow an async work queue.
         microphone.accept(pcm, frames: Int(header.3), sequence: header.1) { [weak self] accepted in
@@ -477,7 +478,7 @@ private final class WiFiPeer {
             switch state {
             case .ready:
                 let initial = Data(("AUTH " + self.upstreamToken + "\n").utf8) + self.prefix
-                self.prefix.removeAll()
+                self.prefix = Data()
                 upstream.send(content: initial, completion: .contentProcessed { [weak self] error in
                     guard let self, !self.closed else { return }
                     if error != nil { self.stop() } else { self.pipe(self.connection, to: upstream, control: true) }

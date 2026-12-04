@@ -218,8 +218,9 @@ private final class InvitationExchange {
     private func read(limit: Int, completion: @escaping (String) throws -> Void) {
         guard !ended else { return }
         if let newline = pending.firstIndex(of: 10) {
-            guard newline <= limit, let line = String(data: pending.prefix(upTo: newline), encoding: .ascii) else { end(nil, "Invalid invitation."); return }
-            pending.removeSubrange(...newline)
+            let lineBytes = newline - pending.startIndex
+            guard lineBytes <= limit, let line = String(data: pending.prefix(upTo: newline), encoding: .ascii) else { end(nil, "Invalid invitation."); return }
+            pending = Data(pending.dropFirst(lineBytes + 1))
             do { try completion(line) } catch { end(nil, "Invalid invitation. Try again.") }; return
         }
         guard pending.count <= limit else { end(nil, "Invalid invitation."); return }
@@ -234,7 +235,7 @@ private final class InvitationExchange {
     private func end(_ code: String?, _ message: String) {
         guard !ended else { return }; ended = true
         deadline?.cancel(); deadline = nil; waiting = nil; ask = nil
-        connection.stateUpdateHandler = nil; connection.cancel(); pending.removeAll()
+        connection.stateUpdateHandler = nil; connection.cancel(); pending = Data()
         let callback = finish; finish = nil; callback?(code, message)
     }
     func cancel() { finish = nil; end(nil, "") }

@@ -1,6 +1,23 @@
 import Foundation
 import AudioToolbox
 
+extension Data {
+    /// Drops `count` leading bytes and compacts slice storage once `startIndex` advances past 16 KB
+    /// (or immediately when emptied). Swift's `Foundation.Data.removeFirst` only advances `startIndex`
+    /// — even when `isEmpty` becomes true or `removeAll(keepingCapacity: true)` is called — which
+    /// otherwise causes long-lived audio/socket stream buffers to grow `__DataStorage` into multi-GB swap.
+    mutating func consumePrefix(_ count: Int) {
+        if count >= self.count {
+            self = Data()
+            return
+        }
+        removeFirst(count)
+        if startIndex >= 16_384 {
+            self = Data(self)
+        }
+    }
+}
+
 /// Native AudioToolbox 48 kHz stereo Opus packetizer (Mac) and decoder (iOS / Mac tests).
 /// Uses 20 ms (960-frame) CELT/Opus packets (~104 kbps stereo = ~13 KB/s) wrapped in BSA2 (0x32415342).
 enum OpusWire {
@@ -69,7 +86,8 @@ final class OpusEncoder48k {
     }
 
     func reset() {
-        pcmAccumulator.removeAll(keepingCapacity: true)
+        pcmAccumulator = Data()
+        pcmAccumulator.reserveCapacity(OpusWire.pcmChunkBytes * 2)
         if let converter { AudioConverterReset(converter) }
     }
 
@@ -100,7 +118,7 @@ final class OpusEncoder48k {
         let chunkNs = UInt64(OpusWire.framesPerPacket) * 1_000_000_000 / UInt64(OpusWire.sampleRate) // 20_000_000 ns
         while pcmAccumulator.count >= OpusWire.pcmChunkBytes {
             var chunk = Data(pcmAccumulator.prefix(OpusWire.pcmChunkBytes))
-            pcmAccumulator.removeFirst(OpusWire.pcmChunkBytes)
+            pcmAccumulator.consumePrefix(OpusWire.pcmChunkBytes)
             let stamp = headCapturedAtNs
             headCapturedAtNs &+= chunkNs
 
