@@ -3,12 +3,12 @@
   <channel>
     <title>PairIt updates</title>
     <item>
-      <title>PairIt 1.1.0 (build 31)</title>
-      <pubDate>Mon, 30 Nov 2026 07:06:19 +0000</pubDate>
-      <sparkle:version>31</sparkle:version>
+      <title>PairIt 1.1.0 (build 32)</title>
+      <pubDate>Fri, 04 Dec 2026 18:49:07 +0000</pubDate>
+      <sparkle:version>32</sparkle:version>
       <sparkle:shortVersionString>1.1.0</sparkle:shortVersionString>
       <sparkle:minimumSystemVersion>14.2</sparkle:minimumSystemVersion>
-      <enclosure url="https://github.com/Json604/pairIt-download/releases/download/v1.1.0-preview.31/PairIt-Mac-1.1.0-build-31.zip" length="3712129" type="application/octet-stream" sparkle:edSignature="mFSOk9qNfqQX+ImEFyapHjOIxgdoOqYvm/ev7i8yiTEQX1S/IKZDe+Gepwe65HenX6/n55AC4AKJj9dzi7IDCQ==" />
+      <enclosure url="https://github.com/Json604/pairIt-download/releases/download/v1.1.0-preview.32/PairIt-Mac-1.1.0-build-32.zip" length="3710794" type="application/octet-stream" sparkle:edSignature="hFmBywSimDy2Lu2DHVhXvHqILkIXSo897UicI1CqIVG8W4d2j/3gRCMXNWX7hmwdmYFpnFm1V+9gDzP58faUAg==" />
     </item>
   </channel>
 </rss>
