@@ -63,7 +63,7 @@ final class RelayConnection {
                                   RelaySettings.TransportMode mode, int timeoutMs) {
         if (expectedPin == null || !expectedPin.matches("[a-f0-9]{64}")) return false;
         if (mode.allowsBluetooth() && BluetoothRelayTransport.isAvailable(context)) {
-            try (Socket connection = openPinnedBluetooth(context, expectedPin, "STATUS1", Math.max(2400, timeoutMs), false, s -> { })) {
+            try (Socket connection = openPinnedBluetooth(context, expectedPin, "STATUS1", Math.max(4500, timeoutMs), false, mode == RelaySettings.TransportMode.AUTO, s -> { })) {
                 if (checkStatusReply(connection, 1800)) return true;
             } catch (Exception ignored) { }
             if (!mode.allowsWifi()) return false;
@@ -99,9 +99,12 @@ final class RelayConnection {
         Exception btError = null;
         if (mode.allowsBluetooth() && context != null && BluetoothRelayTransport.isAvailable(context)) {
             try {
+                // Give Auto mode the same full Bluetooth budget (8.5 s) once the Mac is visible over BLE
+                // so transient GATT/L2CAP retries succeed over Bluetooth instead of falling back to Wi-Fi,
+                // while still failing fast (~3.6 s) to Wi-Fi if no Mac BLE beacon is nearby.
                 return openPinnedBluetooth(context, expectedPin, message,
-                        mode == RelaySettings.TransportMode.BLUETOOTH ? Math.max(8500, timeoutMs) : 4000,
-                        streaming, opened);
+                        Math.max(8500, timeoutMs),
+                        streaming, mode == RelaySettings.TransportMode.AUTO, opened);
             } catch (Exception error) {
                 if (ConnectionHealth.identityRejected(error)) throw error;
                 btError = error;
@@ -137,8 +140,8 @@ final class RelayConnection {
     }
 
     private static Socket openPinnedBluetooth(Context context, String expectedPin, String message, int timeoutMs,
-                                              boolean streaming, Consumer<Socket> opened) throws Exception {
-        Socket raw = BluetoothRelayTransport.open(context, expectedPin, timeoutMs, opened);
+                                              boolean streaming, boolean fastFallbackWhenUnseen, Consumer<Socket> opened) throws Exception {
+        Socket raw = BluetoothRelayTransport.open(context, expectedPin, timeoutMs, fastFallbackWhenUnseen, opened);
         try {
             raw.setSoTimeout(Math.max(2500, timeoutMs));
             return wrapPinnedTls(raw, "127.0.0.1", 5002, expectedPin, message, streaming, true);

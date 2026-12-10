@@ -33,9 +33,11 @@ final class PcmInbox {
     private volatile long bestClockOffset = Long.MAX_VALUE;
     private volatile long synchronizedOffset;
     private volatile long bestRoundTrip = Long.MAX_VALUE;
+    private volatile long previousBestRoundTrip = Long.MAX_VALUE;
     volatile int clockSamples;
     volatile int presentationTargetMs, presentationListeners, presentationCapable;
     private volatile long clockWindow;
+    private volatile int windowSamples;
 
     PcmInbox() { this(null); }
     PcmInbox(Supplier<FrameDecoder> opusDecoderFactory) { this.opusDecoderFactory = opusDecoderFactory; }
@@ -44,8 +46,17 @@ final class PcmInbox {
         if (sent < 0 || server < 0) return;
         long roundTrip = received - sent;
         if (roundTrip < 0 || roundTrip > 1_000_000_000L) return;
-        if (received - clockWindow > 30_000_000_000L) { bestRoundTrip = Long.MAX_VALUE; clockWindow = received; }
-        if (roundTrip < bestRoundTrip) {
+        if (received - clockWindow > 30_000_000_000L) {
+            if (bestRoundTrip != Long.MAX_VALUE) previousBestRoundTrip = bestRoundTrip;
+            bestRoundTrip = Long.MAX_VALUE;
+            windowSamples = 0;
+            clockWindow = received;
+        }
+        windowSamples++;
+        boolean acceptAfterRollover = previousBestRoundTrip == Long.MAX_VALUE
+                || roundTrip <= previousBestRoundTrip + 12_000_000L
+                || windowSamples >= 5;
+        if (roundTrip < bestRoundTrip && acceptAfterRollover) {
             bestRoundTrip = roundTrip;
             synchronizedOffset = sent + roundTrip / 2 - server;
         }
@@ -180,6 +191,17 @@ final class PcmInbox {
         return packet;
     }
     void clear() { discarded += queue.size(); queue.clear(); }
+
+    /** Drops packets queued far past their playout deadline after a network burst so A/V sync recovers cleanly. */
+    int dropStale(long nowNs, long clockOffset, long maxAgeNs) {
+        int dropped = 0;
+        while (queue.size() > 2) {
+            Packet head = queue.peek();
+            if (head == null || nowNs - head.capturedAt - clockOffset <= maxAgeNs) break;
+            if (queue.poll() != null) { discarded++; dropped++; }
+        }
+        return dropped;
+    }
 
     // Clocks are not synchronized: only variation above the session's best arrival
     // is observable here. Includes relative clock drift; never label it one-way latency.

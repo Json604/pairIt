@@ -36,6 +36,7 @@ final class MacCompanionModel: ObservableObject {
     @Published var outputHeld = false
     @Published var computerOutput = false
     @Published var playbackAction: Bool?
+    @Published var refreshingAudio = false
     @Published var pairingConfirmed = false
     @Published var receiverDetail = "No active listeners"
     @Published var phones: [RelayPhone] = []
@@ -66,6 +67,7 @@ final class MacCompanionModel: ObservableObject {
     var quit: () -> Void = {}
     var changeAddress: () -> Void = {}
     var setPhonePlayback: (Bool) -> Void = { _ in }
+    var refreshAudio: () -> Void = {}
     var selectOutput: (Bool) -> Void = { _ in }
     var panelWidth: CGFloat { page == 1 ? 500 : 300 }
     var panelHeight: CGFloat { page == 1 ? 330 : page == 0 ? (microphoneEnabled ? 340 : !outputInstalled ? 390 : ((connected || parkedCount > 0) ? connectedHeight : (!sharing || connectionFailed ? 240 : 200 + (reconnectablePhones.isEmpty ? 0 : CGFloat(30 + reconnectablePhones.prefix(4).count * 46)))) + (outputInstalled && !volumeControlsInstalled ? 76 : 0)) : 470 }
@@ -73,7 +75,7 @@ final class MacCompanionModel: ObservableObject {
     private var connectedHeight: CGFloat {
         let rows = phones.isEmpty ? 46 : phones.reduce(CGFloat(0)) { $0 + ($1.level == nil ? 48 : 78) }
         let saved = reconnectablePhones.isEmpty ? 0 : CGFloat(30 + reconnectablePhones.prefix(4).count * 46)
-        return min(640, 300 + rows + saved + (mediaKeysAllowed ? 0 : 58))
+        return min(660, 344 + rows + saved + (mediaKeysAllowed ? 0 : 58))
     }
     var needsAudioPermission: Bool { outputInstalled && detail.hasPrefix("Capture failed") }
     var connectionFailed: Bool { detail.hasPrefix("Couldn’t start") || network.hasPrefix("Wi-Fi unavailable") }
@@ -287,7 +289,16 @@ struct MacCompanionView: View {
                         else { Image(systemName:model.receiverCount > 0 && !model.computerOutput ? "pause.fill":"play.fill") }
                         Text(model.playbackAction == true ? "Resuming…" : model.playbackAction == false ? "Pausing…" : model.receiverCount > 0 && !model.computerOutput ? "Pause audio" : "Resume audio")
                     }
-                }.buttonStyle(RelayPrimaryButtonStyle()).disabled(model.playbackAction != nil)
+                }.buttonStyle(RelayPrimaryButtonStyle()).disabled(model.playbackAction != nil || model.refreshingAudio)
+                Button { model.refreshAudio() } label: {
+                    HStack(spacing: 6) {
+                        if model.refreshingAudio { ProgressView().controlSize(.small) }
+                        else { Image(systemName: "arrow.clockwise") }
+                        Text(model.refreshingAudio ? "Refreshing audio…" : "Refresh audio")
+                    }
+                }.buttonStyle(RelayQuietButtonStyle())
+                    .disabled(model.refreshingAudio || model.playbackAction != nil || model.receiverCount == 0 || model.computerOutput)
+                    .help("Restart Mac audio capture and re-align video sync without disconnecting your phones")
                 HStack {
                     Button("Pair a phone") { model.navigate(to: 1) }
                     Spacer()

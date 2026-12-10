@@ -26,11 +26,13 @@ internal sealed class CompanionForm : Form
     private readonly FlowLayoutPanel pairedPhonesPanel = new() { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, BackColor = Color.Transparent, Margin = Padding.Empty, Padding = Padding.Empty, Visible = false };
     private readonly TableLayoutPanel content;
     private readonly System.Windows.Forms.Timer updateTimer = new() { Interval = 900000, Enabled = true };
-    private bool updating,playbackBusy;
+    private bool updating, playbackBusy, refreshingAudio;
     private string? connectingPhone, renderedConnecting;
     private CancellationTokenSource? connectCts;
     private IReadOnlyList<NearbyPhone> renderedPaired = [];
-    private readonly PlaybackButton playback=new(){Text="Resume audio",Dock=DockStyle.Fill,BackColor=Color.FromArgb(17,17,17),ForeColor=Color.White,FlatStyle=FlatStyle.Flat};
+    private readonly PlaybackButton playback = new() { Text = "Resume audio", Dock = DockStyle.Fill, BackColor = Color.FromArgb(17, 17, 17), ForeColor = Color.White, FlatStyle = FlatStyle.Flat };
+    private readonly Button refreshAudio = ActionButton("Refresh audio");
+    private readonly TableLayoutPanel playbackRow = new() { Dock = DockStyle.Fill, ColumnCount = 2, Margin = Padding.Empty, Padding = new Padding(0, 2, 0, 2), BackColor = Color.Transparent };
     private Form? pairingWindow;
     internal bool ExitRequested;
 
@@ -57,10 +59,19 @@ internal sealed class CompanionForm : Form
         segment.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50)); segment.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 50));
         phone.Dock = computer.Dock = DockStyle.Fill; phone.Click += async (_, _) => await SetOutputAsync(false); computer.Click += async (_, _) => await SetOutputAsync(true);
         segment.Controls.Add(phone, 0, 0); segment.Controls.Add(computer, 1, 0); outputs.Controls.Add(segment); outputs.Controls.Add(label); content.Controls.Add(outputs, 0, 3);
-        content.Controls.Add(playback,0,4);
+        playbackRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 52));
+        playbackRow.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 48));
+        playback.Margin = new Padding(0, 0, 4, 0);
+        refreshAudio.Dock = DockStyle.Fill;
+        refreshAudio.Margin = new Padding(4, 0, 0, 0);
+        toolTip.SetToolTip(refreshAudio, "Restart computer audio capture and re-align playback timing without disconnecting phones");
+        refreshAudio.Click += async (_, _) => await RefreshAudioAsync();
+        playbackRow.Controls.Add(playback, 0, 0);
+        playbackRow.Controls.Add(refreshAudio, 1, 0);
+        content.Controls.Add(playbackRow, 0, 4);
         playback.Click+=async (_,_)=>{
-            if(playbackBusy)return;bool playing=sessions.Status.ActiveReceivers==0||sessions.Status.ComputerOutput;
-            playbackBusy=true;playback.Busy=true;playback.Text=playing?"Resuming…":"Pausing…";playback.Enabled=false;
+            if(playbackBusy||refreshingAudio)return;bool playing=sessions.Status.ActiveReceivers==0||sessions.Status.ComputerOutput;
+            playbackBusy=true;playback.Busy=true;playback.Text=playing?"Resuming…":"Pausing…";playback.Enabled=false;refreshAudio.Enabled=false;
             string? failure=null;
             try{await sessions.RequestPlaybackAsync(playing);}catch(Exception error){failure=error.Message;}
             finally{playbackBusy=false;playback.Busy=false;Render(sessions.Status);if(failure!=null)status.Text=failure;}
@@ -243,8 +254,12 @@ internal sealed class CompanionForm : Form
         }
         var ready = value.Receivers > 0;
         status.Text = value.Receivers > 0 ? $"{value.PhoneNames}\n{(value.ActiveReceivers > 0 && !value.ComputerOutput ? "Listening" : value.ComputerOutput ? "Computer output" : "Paused")}" : sessions.CurrentSettings.MicrophoneEnabled ? value.MicrophoneActive ? "Phone microphone active" : "Phone microphone ready. Start it on your phone." : "No phones connected";
-        playback.Visible=ready;playback.Enabled=ready&&!playbackBusy;
-        if(!playbackBusy)playback.Text=value.ActiveReceivers>0&&!value.ComputerOutput?"Pause audio":"Resume audio";
+        playbackRow.Visible = ready;
+        playback.Visible = ready; playback.Enabled = ready && !playbackBusy && !refreshingAudio;
+        if (!playbackBusy) playback.Text = value.ActiveReceivers > 0 && !value.ComputerOutput ? "Pause audio" : "Resume audio";
+        refreshAudio.Visible = ready;
+        refreshAudio.Enabled = ready && value.ActiveReceivers > 0 && !value.ComputerOutput && !updating && !playbackBusy && !refreshingAudio;
+        if (!refreshingAudio) refreshAudio.Text = "Refresh audio";
         outputs.Visible = ready; disconnect.Visible = ready || sessions.CurrentSettings.SharingEnabled || sessions.CurrentSettings.MicrophoneEnabled;
         phone.Enabled = computer.Enabled = sessions.CurrentSettings.SharingEnabled && !updating;
         PairItAppearance.Select(phone, !value.ComputerOutput); PairItAppearance.Select(computer, value.ComputerOutput);
@@ -280,6 +295,14 @@ internal sealed class CompanionForm : Form
         try { await sessions.SetComputerOutputAsync(useComputer); }
         catch { error = "Could not switch output."; }
         finally { updating = false; Render(sessions.Status); if (error != null) status.Text = error; }
+    }
+    private async Task RefreshAudioAsync()
+    {
+        if (refreshingAudio || playbackBusy || updating) return;
+        refreshingAudio = true; refreshAudio.Text = "Refreshing…"; Render(sessions.Status); string? error = null;
+        try { await sessions.RefreshAudioAsync(); }
+        catch { error = "Could not refresh audio."; }
+        finally { refreshingAudio = false; Render(sessions.Status); if (error != null) status.Text = error; }
     }
     private async Task PairAsync()
     {

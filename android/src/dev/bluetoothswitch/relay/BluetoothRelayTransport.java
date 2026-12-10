@@ -98,6 +98,11 @@ final class BluetoothRelayTransport {
 
     @SuppressLint("MissingPermission")
     static Socket open(Context context, String expectedPin, int timeoutMs, Consumer<Socket> opened) throws IOException {
+        return open(context, expectedPin, timeoutMs, false, opened);
+    }
+
+    @SuppressLint("MissingPermission")
+    static Socket open(Context context, String expectedPin, int timeoutMs, boolean fastFallbackWhenUnseen, Consumer<Socket> opened) throws IOException {
         if (context == null || expectedPin == null || !expectedPin.matches("[a-f0-9]{64}")) {
             throw new IOException("Invalid computer identity");
         }
@@ -133,14 +138,14 @@ final class BluetoothRelayTransport {
             for (int round = 0; round < 2; round++) {
                 long remaining = overallDeadline - SystemClock.elapsedRealtime();
                 if (remaining < 900L) break;
-                long scanBudget = Math.min(round == 0 ? 2200L : 1800L, Math.max(700L, remaining / 3));
+                long scanBudget = Math.min(round == 0 ? 2200L : (fastFallbackWhenUnseen ? 1200L : 1800L), Math.max(700L, remaining / 3));
                 List<BluetoothDevice> candidates = scanCandidates(adapter, expectedAdvName, scanBudget);
                 if (candidates.isEmpty()) {
                     if (lastFailure == null) {
                         lastFailure = new IOException("Mac Bluetooth not found — turn on Bluetooth and PairIt on your Mac");
                     }
                     if (round == 0 && overallDeadline - SystemClock.elapsedRealtime() > 1600L) {
-                        SystemClock.sleep(350);
+                        SystemClock.sleep(fastFallbackWhenUnseen ? 250 : 350);
                         continue;
                     }
                     break;

@@ -20,6 +20,7 @@ final class RelayPlayback {
     private var estimates: [Double] = []
     private var lastEstimate: Double = 0
     private var lockedEstimate = false
+    private var lockedTotalMs: Double?
     private var lastDrift: Double = 0, referencePhase: Double?, filteredError = 0.0
     private let requestedMode: RelayPlaybackMode
     private var learning: [(residual: Double, duration: Double)] = []
@@ -68,7 +69,7 @@ final class RelayPlayback {
     private func resetEpoch() {
         scheduled = 0; sourceAnchor = 0; previous = nil; lastAcceptedTime = 0; playing = false
         feedbackFrame = nil
-        fadeFrames = 0; estimates.removeAll(); lockedEstimate = false; lastEstimate = 0
+        fadeFrames = 0; estimates.removeAll(); lockedEstimate = false; lockedTotalMs = nil; lastEstimate = 0
         lastDrift = 0; referencePhase = nil; filteredError = 0; speed.rate = 1
     }
     private func configure(rate: Double) throws {
@@ -100,7 +101,10 @@ final class RelayPlayback {
             resetEpoch()
             lastAcceptedTime = now
         } else {
-            let discontinuity = previous.map { packet.sequence != ($0 &+ 1) && packet.sequence > ($0 &+ 6) } ?? false
+            let discontinuity = previous.map { prev -> Bool in
+                let delta = packet.sequence &- prev
+                return delta == 0 || delta > 6
+            } ?? false
             if discontinuity { recover() }
             if playing, let stamp = player.lastRenderTime, let position = player.playerTime(forNodeTime: stamp), position.isSampleTimeValid {
                 let remaining = scheduled - position.sampleTime
@@ -178,15 +182,28 @@ final class RelayPlayback {
         let rendered = Double(position.sampleTime) / rate
         let renderHost = AVAudioTime.seconds(forHostTime: stamp.hostTime)
         let phase = renderHost - sourceAnchor - rendered
-        if now - lastDrift >= 2 {
+        if now - lastDrift >= 1.5 {
             lastDrift = now
             if referencePhase == nil { referencePhase = phase }
             let aligned = presentationTargetMs > 0 && outputDelayMs != nil
-            let error = aligned ? phase + player.outputPresentationLatency - Double(presentationTargetMs + correctedRenderDelay - PresentationTiming.renderDelay(minimum: minimumCushionMs, output: outputDelayMs, target: presentationTargetMs)) / 1000 : phase - referencePhase!
-            filteredError = filteredError * 0.8 + error * 0.2
-            let correction = aligned ? PresentationTiming.rateCorrection(errorMs: filteredError * 1000)
-                : (abs(filteredError) < 0.004 ? 0 : max(-0.001, min(0.001, filteredError / 20)))
-            speed.rate = Float(1 + correction)
+            let liveTotal = phase + player.outputPresentationLatency
+            let error: Double
+            if aligned {
+                error = liveTotal - Double(presentationTargetMs + correctedRenderDelay - PresentationTiming.renderDelay(minimum: minimumCushionMs, output: outputDelayMs, target: presentationTargetMs)) / 1000
+                filteredError = filteredError * 0.8 + error * 0.2
+                let correction = PresentationTiming.rateCorrection(errorMs: filteredError * 1000)
+                speed.rate = Float(1 + correction)
+            } else if let targetMs = lockedTotalMs {
+                error = liveTotal - targetMs / 1000
+                filteredError = filteredError * 0.65 + error * 0.35
+                let correction = abs(filteredError) < 0.002 ? 0 : max(-0.005, min(0.005, filteredError / 10))
+                speed.rate = Float(1 + correction)
+            } else {
+                error = phase - referencePhase!
+                filteredError = filteredError * 0.8 + error * 0.2
+                let correction = abs(filteredError) < 0.003 ? 0 : max(-0.003, min(0.003, filteredError / 15))
+                speed.rate = Float(1 + correction)
+            }
         }
         guard !lockedEstimate, now - lastEstimate >= 0.5 else { return }
         lastEstimate = now
@@ -200,6 +217,7 @@ final class RelayPlayback {
         guard sorted[5] - sorted[1] <= 30 else { return }
         lockedEstimate = true
         let total = Int(sorted[3].rounded())
+        lockedTotalMs = Double(total)
         onEstimate?(total)
         if outputDelayMs == nil {
             outputDelayMs = PresentationTiming.outputDelay(total: total, render: Int((cushion * 1000).rounded()))

@@ -1290,7 +1290,7 @@ public class RelayService extends Service {
         AudioTrack track = null;
         int seenOutputRevision = outputRevision;
         int rate = 0, seenGeneration = -1, underruns = 0, primedFrames = 0, leadFrames = 0;
-        int cushionMs = PlayoutTiming.CUSHION_MS, minimumCushionMs = cushionMs, outputDelayMs = -1;
+        int cushionMs = PlayoutTiming.CUSHION_MS, minimumCushionMs = cushionMs, outputDelayMs = -1, lockedPresentationMs = -1;
         alignmentReport = "STATS ALIGN1 " + minimumCushionMs + " -1\n";
         // Bluetooth L2CAP + Opus runs at Reliable 320 ms cushion to absorb BLE connection-interval bursts cleanly.
         InteractivePlayback interactive = (!overBluetooth && interactiveMode) ? new InteractivePlayback() : null;
@@ -1363,7 +1363,7 @@ public class RelayService extends Service {
                         routeConfigured = false;
                     }
                     seenGeneration = generation.get();
-                    writtenFrames = 0; playing = false; primedFrames = 0; firstPacket = null; trackUnmuted = false; routeMismatchSince = 0;
+                    writtenFrames = 0; playing = false; primedFrames = 0; firstPacket = null; trackUnmuted = false; routeMismatchSince = 0; lockedPresentationMs = -1;
                     timing.reset(); videoTiming.reset(); ramp.restart(rate); previousSequence = -1;
                     if (interactive != null) { interactive.resetLearning(); learning = !interactive.fallback(); }
                     if (learning) leadFrames = prepareInteractiveTrack(track, rate);
@@ -1373,7 +1373,7 @@ public class RelayService extends Service {
                 }
                 if (seenGeneration != generation.get()) {
                     track.pause(); track.flush(); track.setPlaybackRate(rate);
-                    writtenFrames = 0; playing = false; primedFrames = 0; firstPacket = null; trackUnmuted = false; routeMismatchSince = 0;
+                    writtenFrames = 0; playing = false; primedFrames = 0; firstPacket = null; trackUnmuted = false; routeMismatchSince = 0; lockedPresentationMs = -1;
                     timing.reset(); videoTiming.reset(); ramp.restart(rate); previousSequence = -1;
                     seenGeneration = generation.get(); inbox.clear(); continue;
                 }
@@ -1415,11 +1415,21 @@ public class RelayService extends Service {
                 previousSequence = packet.sequence;
 
                 if (returningFromIdlePause) {
-                    // Clean silence-to-audio resume after the user paused & unpaused video on the Mac:
-                    // absorb the natural idle underrun count without wiping newly arrived audio packets.
+                    // Clean silence-to-audio re-anchor after pausing/seeking video on the computer:
+                    // resets AudioTrack's playhead to the exact cushion deadline with zero audible drop
+                    // while keeping calibrated videoTiming intact so A/V sync never drifts across pauses.
+                    if (inbox.queuedPackets() <= 4) {
+                        track.pause(); track.flush(); track.setPlaybackRate(rate);
+                        writtenFrames = 0; playing = false; primedFrames = 0; firstPacket = packet;
+                        timing.reset();
+                    }
                     underruns = track.getUnderrunCount();
                     ramp.restart(rate);
                 } else if (playing) {
+                    int shed = inbox.queuedPackets() > 4
+                            ? inbox.dropStale(nowNs, inbox.clockOffset(), (cushionMs + 180L) * 1_000_000L)
+                            : 0;
+                    if (shed > 0) ramp.restart(rate);
                     int currentUnderruns = track.getUnderrunCount();
                     boolean majorDiscontinuity = seqDelta == 0 || seqDelta > 6;
                     boolean starved = currentUnderruns > underruns + 1 && inbox.queuedPackets() == 0;
@@ -1428,7 +1438,7 @@ public class RelayService extends Service {
                         if (interactiveMode && interactive != null) interactive.recovery();
                         // Re-anchor smoothly without discarding valid packets unless queue overflowed.
                         track.pause(); track.flush(); track.setPlaybackRate(rate);
-                        writtenFrames = 0; playing = false; primedFrames = 0; firstPacket = packet;
+                        writtenFrames = 0; playing = false; primedFrames = 0; firstPacket = packet; lockedPresentationMs = -1;
                         timing.reset(); videoTiming.reset(); ramp.restart(rate);
                         if (inbox.queuedPackets() > 24) inbox.clear();
                     } else {
@@ -1501,6 +1511,7 @@ public class RelayService extends Service {
                 }
                 Integer videoDelay = videoTiming.observe(track, inbox, packet, writtenFrames, started);
                 if (videoDelay != null && canPlay() && generation.get() == currentGeneration) {
+                    lockedPresentationMs = videoDelay;
                     if (outputDelayMs < 0) {
                         outputDelayMs = PresentationTiming.outputDelay(videoDelay, cushionMs);
                         alignmentReport = "STATS ALIGN1 " + minimumCushionMs + " " + outputDelayMs + "\n";
@@ -1511,9 +1522,25 @@ public class RelayService extends Service {
                 }
                 long now = SystemClock.elapsedRealtime();
                 if (now - started > 3000 && timing.correctionDue()) {
-                    int corrected = inbox.presentationTargetMs > 0 && outputDelayMs >= 0
-                            ? timing.correctedPresentationRate(videoTiming.presentationDelay(track, inbox, packet, writtenFrames), correctedTarget, rate)
-                            : timing.correctedRate(packet);
+                    int corrected;
+                    if (inbox.presentationTargetMs > 0 && outputDelayMs >= 0) {
+                        corrected = timing.correctedPresentationRate(videoTiming.presentationDelay(track, inbox, packet, writtenFrames), correctedTarget, rate);
+                    } else if (lockedPresentationMs > 0) {
+                        double liveDelay = videoTiming.presentationDelay(track, inbox, packet, writtenFrames);
+                        corrected = Double.isFinite(liveDelay)
+                                ? timing.correctedSoloRate(liveDelay, lockedPresentationMs, rate)
+                                : timing.correctedRate(inbox, packet);
+                        if (timing.needsReanchor()) {
+                            Log.i(TAG, "SYNC re-anchoring sustained drift liveMs=" + String.format(Locale.US, "%.1f", liveDelay) + " targetMs=" + lockedPresentationMs);
+                            track.pause(); track.flush(); track.setPlaybackRate(rate);
+                            writtenFrames = 0; playing = false; primedFrames = 0; firstPacket = null;
+                            timing.reset(); ramp.restart(rate);
+                            inbox.dropStale(System.nanoTime(), inbox.clockOffset(), cushionMs * 1_000_000L);
+                            continue;
+                        }
+                    } else {
+                        corrected = timing.correctedRate(inbox, packet);
+                    }
                     if (corrected != 0 && corrected != track.getPlaybackRate()) {
                         track.setPlaybackRate(corrected);
                     }

@@ -50,6 +50,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 }
             }
         }
+        model.refreshAudio = { [weak self] in
+            guard let self, !self.model.refreshingAudio, self.model.sharing, self.model.receiverCount > 0, !self.model.computerOutput else { return }
+            self.model.refreshingAudio = true
+            self.server.refreshAudio { [weak self] ok in
+                guard let self else { return }
+                self.model.refreshingAudio = false
+                if ok { self.model.announce("Audio refreshed.") }
+                else { self.model.showFeedback("Could not refresh Mac audio. Try again.", isError: true) }
+            }
+        }
         model.setPlaybackFor = { [weak self] phone, playing in self?.server.requestPhonePlayback(playing, phone: phone) }
         model.setPhoneVolume = { [weak self] phone, level in self?.server.setPhoneVolume(phone, level: level) }
         model.disconnectPhone = { [weak self] phone in self?.server.disconnectPhone(phone) }

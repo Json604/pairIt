@@ -61,7 +61,7 @@ final class RelayTransport {
     private var retry = 0, pingCount = 0
     private var retryTicket = 0
     private var lastReceived = RelayClock.nanoseconds
-    private var bestRTT = Int64.max, clockWindow: Int64 = 0
+    private var bestRTT = Int64.max, previousBestRTT = Int64.max, clockWindow: Int64 = 0, windowSamples = 0
     private(set) var clockOffset: Int64 = 0
     private(set) var clockSamples = 0
     private(set) var connections = 0
@@ -278,7 +278,7 @@ final class RelayTransport {
     private func connect() {
         guard running else { return }
         onState?(connections == 0 ? "Connecting to your computer" : "Reconnecting to your computer")
-        clockSamples = 0; bestRTT = .max; clockWindow = 0; pingCount = 0; bytes = Data()
+        clockSamples = 0; bestRTT = .max; previousBestRTT = .max; clockWindow = 0; windowSamples = 0; pingCount = 0; bytes = Data()
         opusDecoder?.reset()
         bluetoothClient?.close(); bluetoothClient = nil; usingBluetooth = false
         onPresentationTarget?(0, 0, 0)
@@ -287,11 +287,13 @@ final class RelayTransport {
         outputRequestPing = nil // Retry an unacknowledged user choice on the new socket.
         let mode = UserDefaults.standard.string(forKey: "transportMode") ?? "auto"
         #if os(iOS) && !targetEnvironment(simulator)
-        if hostOverride == nil && (mode == "bluetooth" || mode == "auto") && (mac.platform == "macos" || mac.platform == "mac") {
+        let platform = mac.platform ?? ""
+        let macPlatform = platform.isEmpty || platform == "macos" || platform == "mac"
+        if hostOverride == nil && (mode == "bluetooth" || mode == "auto") && macPlatform {
             let bt = BluetoothRelayClient(expectedPin: mac.pin)
             bluetoothClient = bt
             let ticket = retryTicket
-            bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 4.0 : 2.5) { [weak self] localPort in
+            bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 8.0 : 6.0) { [weak self] localPort in
                 guard let self else { return }
                 self.queue.async {
                     guard self.running, self.retryTicket == ticket else { bt.close(); return }
@@ -443,8 +445,17 @@ final class RelayTransport {
                 let sent: UInt64 = integer(at: 8), server: UInt64 = integer(at: 16)
                 let now = RelayClock.nanoseconds, roundTrip = now - Int64(clamping: sent)
                 if roundTrip >= 0 && roundTrip <= 1_000_000_000 {
-                    if now - clockWindow > 30_000_000_000 { bestRTT = .max; clockWindow = now }
-                    if roundTrip < bestRTT { bestRTT = roundTrip; clockOffset = Int64(clamping: sent) + roundTrip / 2 - Int64(clamping: server) }
+                    if now - clockWindow > 30_000_000_000 {
+                        if bestRTT != .max { previousBestRTT = bestRTT }
+                        bestRTT = .max; windowSamples = 0; clockWindow = now
+                    }
+                    windowSamples += 1
+                    let acceptAfterRollover = previousBestRTT == .max
+                        || roundTrip <= previousBestRTT + 12_000_000
+                        || windowSamples >= 5
+                    if roundTrip < bestRTT && acceptAfterRollover {
+                        bestRTT = roundTrip; clockOffset = Int64(clamping: sent) + roundTrip / 2 - Int64(clamping: server)
+                    }
                     clockSamples += 1
                 }
                 lastTrafficAt = RelayClock.nanoseconds

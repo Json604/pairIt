@@ -186,6 +186,38 @@ public sealed class DesktopSessions(IAudioEndpoints endpoints, IMediaHandoffCont
         finally { lifecycle.Release(); }
     }
 
+    /// <summary>Restarts computer audio capture cleanly while keeping connected phones intact,
+    /// advancing the packet sequence so phones flush stale audio and re-anchor timing.</summary>
+    public async Task RefreshAudioAsync()
+    {
+        await lifecycle.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (disposed || microphone != null || computerOutput || !settings.SharingEnabled) return;
+            ISystemAudioSource? previous;
+            lock (state)
+            {
+                if (!receivers.Values.Any(peer => peer.Active && !peer.Cancellation.IsCancellationRequested)) return;
+                previous = source;
+                source = null;
+                observedVolume = null;
+                sequence += 100;
+                foreach (var peer in receivers.Values) peer.DiscardQueuedAudio();
+            }
+            if (previous != null) await previous.DisposeAsync().ConfigureAwait(false);
+            captureRetryAfter = 0;
+            try { await UpdateCaptureAsync(CancellationToken.None).ConfigureAwait(false); }
+            catch (Exception error)
+            {
+                lock (state) computerOutput = true;
+                SetMessage(error is NotSupportedException ? error.Message : "Could not refresh the selected audio source. Check Settings and try again.");
+                return;
+            }
+            PublishOutputStatus();
+        }
+        finally { lifecycle.Release(); }
+    }
+
     private void PublishOutputStatus() => SetMessage(computerOutput
         ? "Computer output selected. Phone connections stay ready."
         : Status.ActiveReceivers == 0 ? "Phone headphones selected. Start or resume audio on your phone."

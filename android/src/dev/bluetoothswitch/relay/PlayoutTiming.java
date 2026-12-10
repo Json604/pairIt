@@ -12,6 +12,7 @@ final class PlayoutTiming {
     private long lastCorrection;
     private double filteredError;
     private double submissionTarget = Double.NaN;
+    private int sustainedDriftCount;
     private final int cushionMs;
     private final LongSupplier clock;
     int recoveries;
@@ -20,7 +21,7 @@ final class PlayoutTiming {
     PlayoutTiming(int cushionMs) { this(cushionMs, System::nanoTime); }
     PlayoutTiming(int cushionMs, LongSupplier clock) { this.cushionMs = cushionMs; this.clock = clock; }
 
-    void reset() { clockOffset = Long.MIN_VALUE; lastCorrection = 0; filteredError = 0; submissionTarget = Double.NaN; }
+    void reset() { clockOffset = Long.MIN_VALUE; lastCorrection = 0; filteredError = 0; submissionTarget = Double.NaN; sustainedDriftCount = 0; }
 
     int start(PcmInbox inbox, PcmInbox.Packet packet, boolean shared, BooleanSupplier active) {
         clockOffset = inbox.clockOffset();
@@ -40,7 +41,9 @@ final class PlayoutTiming {
         return (clock.getAsLong() - packet.capturedAt - clockOffset) / 1e6 - cushionMs;
     }
 
-    boolean correctionDue() { return clock.getAsLong() - lastCorrection >= 2_000_000_000L; }
+    boolean correctionDue() { return clock.getAsLong() - lastCorrection >= 1_500_000_000L; }
+
+    boolean needsReanchor() { return sustainedDriftCount >= 3; }
 
     int correctedPresentationRate(double measuredMs, int targetMs, int rate) {
         long now = clock.getAsLong();
@@ -50,17 +53,42 @@ final class PlayoutTiming {
         return (int)Math.round(rate * (1 + PresentationTiming.rateCorrection(filteredError)));
     }
 
+    /**
+     * Smooth solo A/V sync servo against the locked presentation latency sent to the computer's video player.
+     * Uses up to ±0.5% pitch-imperceptible rate adjustment so Wi-Fi micro-stalls and crystal skew converge
+     * back to 0 ms drift without audible audio drops.
+     */
+    int correctedSoloRate(double measuredPresentationMs, int targetPresentationMs, int rate) {
+        long now = clock.getAsLong();
+        if (!Double.isFinite(measuredPresentationMs) || targetPresentationMs <= 0 || now - lastCorrection < 1_500_000_000L) return 0;
+        lastCorrection = now;
+        double error = measuredPresentationMs - targetPresentationMs;
+        filteredError = filteredError * 0.65 + error * 0.35;
+        if (Math.abs(filteredError) > 120.0) sustainedDriftCount++;
+        else sustainedDriftCount = 0;
+        double correction = Math.abs(filteredError) < 2.0 ? 0.0 : Math.max(-0.005, Math.min(0.005, filteredError / 10000.0));
+        return (int)Math.round(rate * (1.0 + correction));
+    }
+
     // Bounded, slow correction for independent source/output crystal clocks.
     // Never speed through a network stall or repeatedly flush small jitter.
     int correctedRate(PcmInbox.Packet packet) {
+        return correctedRate(clockOffset, packet);
+    }
+
+    int correctedRate(PcmInbox inbox, PcmInbox.Packet packet) {
+        return correctedRate(inbox.clockOffset(), packet);
+    }
+
+    private int correctedRate(long offset, PcmInbox.Packet packet) {
         long now = clock.getAsLong();
         if (now - lastCorrection < 2_000_000_000L) return 0;
         lastCorrection = now;
-        double age = submissionErrorMillis(packet);
+        double age = (now - packet.capturedAt - offset) / 1e6 - cushionMs;
         if (Double.isNaN(submissionTarget)) submissionTarget = age;
         double error = age - submissionTarget;
         filteredError = filteredError * 0.8 + error * 0.2;
-        double correction = Math.abs(filteredError) < 4 ? 0 : Math.max(-0.001, Math.min(0.001, filteredError / 20000));
+        double correction = Math.abs(filteredError) < 3 ? 0 : Math.max(-0.003, Math.min(0.003, filteredError / 15000));
         return (int)Math.round(packet.rate * (1 + correction));
     }
 }

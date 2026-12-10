@@ -540,7 +540,7 @@ final class RelayServer {
             let delta = abs(desired - (appliedCompensation ?? 0))
             lock.lock(); let source = capture; lock.unlock()
             do {
-                try source?.adjustSync(desired, refreshClients: appliedCompensation == nil || delta >= 40)
+                try source?.adjustSync(desired, refreshClients: appliedCompensation == nil || delta >= 20)
                 appliedCompensation = desired
                 preferences.set(desired, forKey: "videoCompensationMs")
             } catch { update("Video timing could not update. Reconnect the primary phone.") }
@@ -776,6 +776,29 @@ final class RelayServer {
         guard count != lastReceiverCount || detail != lastReceiverDetail else { return }
         lastReceiverCount = count; lastReceiverDetail = detail
         DispatchQueue.main.async { [weak self] in self?.onReceivers?(count, parked, detail) }
+    }
+    /// Restarts capture and HAL video-sync latency cleanly while keeping every phone connected.
+    func refreshAudio(completion: @escaping (Bool) -> Void = { _ in }) {
+        lifecycle.async { [weak self] in
+            guard let self else { DispatchQueue.main.async { completion(false) }; return }
+            self.lock.lock()
+            let canRefresh = !self.stopped && !self.micLease && !self.computerOutput
+                && self.peers.values.contains(where: { $0.active && !$0.closed })
+            let current = canRefresh ? self.capture : nil
+            if canRefresh {
+                self.capture = nil
+                self.appliedCompensation = nil
+                self.stoppingCapture = current != nil
+                for peer in self.peers.values { peer.discardAudio() }
+            }
+            self.lock.unlock()
+            guard canRefresh else { DispatchQueue.main.async { completion(false) }; return }
+            current?.stop()
+            self.lock.lock(); self.stoppingCapture = false; self.lock.unlock()
+            self.updateCapture()
+            self.lock.lock(); let ok = self.capture != nil && !self.computerOutput; self.lock.unlock()
+            DispatchQueue.main.async { completion(ok) }
+        }
     }
     func disconnect() {
         lock.lock(); let current = Array(peers.values); lock.unlock()
