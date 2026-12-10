@@ -169,8 +169,9 @@ public class MainActivity extends Activity {
     private void confirmTrustedNearby(){
         if(tab!=0||!visible||(appOpenAds!=null&&appOpenAds.isOpening())||AppOpenAds.isPresenting()||pairingDialog!=null||!settings.autoReconnect()||!settings.paired()||automaticConfirmation!=null||confirmedPin.equals(settings.pin()))return;
         for(NearbyDevices.Device device:nearby.snapshot())if(device.pin.equals(settings.pin())){
+            if(!device.viaWifi)continue; // Avoid background GATT contention during idle BLE discovery.
             final String savedPin=settings.pin();confirmedPin=savedPin;
-            automaticConfirmation=new PairingConfirmation(this,PairingCode.saved(settings,settings.connectionHost(device.host)),settings.transportMode(),confirmed->{
+            automaticConfirmation=new PairingConfirmation(this,PairingCode.saved(settings,settings.connectionHost(device.host)),RelaySettings.TransportMode.WIFI,confirmed->{
                 automaticConfirmation=null;if(!settings.pin().equals(savedPin))return;trustedNearby=confirmed;if(confirmed)settings.discovered(device.host,savedPin);renderedKey="";render();
             });break;
         }
@@ -193,10 +194,12 @@ public class MainActivity extends Activity {
         if(checkingComputer)return;
         if(settings.groupGuest()&&device.pin.equals(settings.pin())){connectVerifiedCode(PairingCode.saved(settings,settings.connectionHost(device.host)),false);return;}
         if(RelayService.hasControlConnection()&&device.pin.equals(settings.pin())){selectTab(0);return;}
-        checkingComputer=true;showFeedback("Checking computer…");
-        ComputerOccupancy.check(this,device,settings.transportMode(),count->{
+        checkingComputer=true;if(nearby!=null)nearby.stop();showFeedback("Checking computer…");
+        RelaySettings.TransportMode checkMode = ("windows".equalsIgnoreCase(device.platform) || "linux".equalsIgnoreCase(device.platform))
+                ? RelaySettings.TransportMode.WIFI : settings.configuredTransportMode();
+        ComputerOccupancy.check(this,device,checkMode,count->{
             checkingComputer=false;device.occupancySupported=count>=0;if(!visible||tab!=0||isFinishing()||isDestroyed())return;
-            if(count>0){new GlassDialogBuilder(this).setTitle("Already connected")
+            if(count>0){renderedKey="";render();new GlassDialogBuilder(this).setTitle("Already connected")
                 .setMessage(device.name+" is connected to "+(device.connectedNames.isEmpty()?"another phone":device.connectedNames)+". Want to join their group? Ask that person to open Listen Together and send you an invitation. Keep PairIt open on this phone.")
                 .setPositiveButton("Listen Together",(d,w)->selectTab(1)).setNegativeButton("Not now",null).show();return;}
             if(settings.paired()&&device.pin.equals(settings.pin()))connectVerifiedCode(PairingCode.saved(settings,settings.connectionHost(device.host)),false);
@@ -275,7 +278,7 @@ public class MainActivity extends Activity {
             boolean macPaused=RelayService.state.phase==RelayState.Phase.PLAYING&&RelayService.computerPlayerPaused;
             devicesArea.addView(new ListeningBars(this,RelayService.state.phase==RelayState.Phase.PLAYING&&!macPaused),new LinearLayout.LayoutParams(-1,dp(28)));
             space(devicesArea,16);
-            TextView status=text(macPaused?"Paused on computer · press play on your earphones":RelayService.state.phase==RelayState.Phase.PLAYING?(RelayService.bluetoothSessionActive?"Listening via Bluetooth":"Listening on this phone"):RelayService.computerOutputSelected?"Playing on computer":RelayService.state.phase==RelayState.Phase.PAUSED?"Paused":RelayService.state.title.equals("Waiting for computer audio")?"Connected · play audio on your computer":RelayService.state.phase==RelayState.Phase.CONNECTING||RelayService.state.phase==RelayState.Phase.BUFFERING||RelayService.state.phase==RelayState.Phase.RECONNECTING?"Connecting…":"Ready to listen",13,Color.WHITE,false);
+            TextView status=text(macPaused?"Paused on computer · press play on your earphones":RelayService.state.phase==RelayState.Phase.PLAYING?(RelayService.bluetoothSessionActive?"Listening via Bluetooth":"Listening via Wi-Fi"):RelayService.computerOutputSelected?"Playing on computer":RelayService.state.phase==RelayState.Phase.PAUSED?"Paused":RelayService.state.title.equals("Waiting for computer audio")?"Connected · play audio on your computer":RelayService.state.phase==RelayState.Phase.CONNECTING||RelayService.state.phase==RelayState.Phase.BUFFERING||RelayService.state.phase==RelayState.Phase.RECONNECTING?"Connecting…":"Ready to listen",13,Color.WHITE,false);
             status.setGravity(Gravity.CENTER);devicesArea.addView(status,new LinearLayout.LayoutParams(-1,-2));return;
         }
         java.util.List<NearbyDevices.Device> list=sortedNearby(together);
@@ -294,9 +297,18 @@ public class MainActivity extends Activity {
             deviceRow.addView(node,new LinearLayout.LayoutParams(0,-2,1));
         }
         if(together&&!phoneNodes.isEmpty())map.addView(RelayComponents.phoneOrbit(this,phoneNodes),new LinearLayout.LayoutParams(-1,-2));
-        if(count==0){TextView empty=text(together?"No phones nearby":"Looking for computers…",15,Color.WHITE,false);empty.setGravity(Gravity.CENTER);map.addView(empty,new LinearLayout.LayoutParams(-1,-2));}
+        if(count==0){
+            RelaySettings.TransportMode viewMode=settings.configuredTransportMode();
+            String emptyText;
+            if(together)emptyText="No phones nearby";
+            else if(viewMode==RelaySettings.TransportMode.BLUETOOTH&&!BluetoothRelayTransport.hasPermissions(this))emptyText="Allow Nearby devices for Bluetooth";
+            else if(viewMode==RelaySettings.TransportMode.BLUETOOTH&&!BluetoothRelayTransport.isAvailable(this))emptyText="Turn on Bluetooth to find your Mac";
+            else if(viewMode==RelaySettings.TransportMode.BLUETOOTH)emptyText="Looking for your Mac…";
+            else emptyText="Looking for computers…";
+            TextView empty=text(emptyText,15,Color.WHITE,false);empty.setGravity(Gravity.CENTER);map.addView(empty,new LinearLayout.LayoutParams(-1,-2));
+        }
         space(devicesArea,10);LinearLayout self=column();self.setGravity(Gravity.CENTER);ImageView orb=RelayComponents.ownPhone(this);self.addView(orb,new LinearLayout.LayoutParams(dp(48),dp(48)));space(self,5);TextView ownLabel=text(PhoneDisplayName.get(this)+" (you)",11,0xffdddddd,false);ownLabel.setGravity(Gravity.CENTER);self.addView(ownLabel,new LinearLayout.LayoutParams(-1,-2));devicesArea.addView(self);space(devicesArea,12);
-        TextView countLabel=text(count==0?(together?"Open PairIt on another phone":"Open PairIt on your computer"):count+" "+(together?(count==1?"phone":"phones"):(count==1?"computer":"computers"))+" nearby · same Wi-Fi",11,Color.WHITE,false);countLabel.setGravity(Gravity.CENTER);devicesArea.addView(countLabel);space(devicesArea,12);
+        TextView countLabel=text(nearbyFooterText(list,together),11,Color.WHITE,false);countLabel.setGravity(Gravity.CENTER);devicesArea.addView(countLabel);space(devicesArea,12);
         Runnable anchor=()->{int[] y=new int[2],f=new int[2];orb.getLocationOnScreen(y);field.getLocationOnScreen(f);field.centerY=(y[1]-f[1]+orb.getHeight()/2f)/Math.max(1,field.getHeight());field.invalidate();};orb.post(anchor);discoveryAnchor=anchor;
     }
     /** Saved/selected computers first, then names; duplicate names get a stable suffix. */
@@ -317,7 +329,28 @@ public class MainActivity extends Activity {
     private String nearbyDetail(NearbyDevices.Device d,boolean together){
         String platform=d.platform.equals("macos")?"Mac":d.platform.equals("ios")?"iPhone":d.platform.equals("android")?"Android":d.platform.equals("windows")?"Windows":d.platform.equals("linux")?"Linux":d.platform;
         if(together)return platform;
-        return d.pin.equals(settings.pin())?"Paired":settings.savedComputer(d.pin)!=null?"Saved":platform;
+        String base=d.pin.equals(settings.pin())?"Paired":settings.savedComputer(d.pin)!=null?"Saved":platform;
+        if(d.viaBluetooth&&d.viaWifi)return base+" · BT & Wi-Fi";
+        if(d.viaBluetooth)return base+" · Bluetooth";
+        if(d.viaWifi&&!base.equals(platform))return base+" · Wi-Fi";
+        return base;
+    }
+    private String nearbyFooterText(java.util.List<NearbyDevices.Device> list,boolean together){
+        int count=list.size();
+        if(together){
+            return count==0?"Open PairIt on another phone":count+(count==1?" phone":" phones")+" nearby · same Wi-Fi";
+        }
+        RelaySettings.TransportMode viewMode=settings.configuredTransportMode();
+        if(count==0){
+            if(viewMode==RelaySettings.TransportMode.BLUETOOTH)return "Open PairIt on your Mac with Bluetooth on";
+            if(viewMode==RelaySettings.TransportMode.WIFI)return "Open PairIt on your computer on the same Wi-Fi";
+            return "Open PairIt on your computer (Bluetooth or Wi-Fi)";
+        }
+        boolean anyBt=false,anyWifi=false;
+        for(NearbyDevices.Device d:list){if(d.viaBluetooth)anyBt=true;if(d.viaWifi)anyWifi=true;}
+        String noun=viewMode==RelaySettings.TransportMode.BLUETOOTH?(count==1?"Mac":"Macs"):(count==1?"computer":"computers");
+        String via=anyBt&&anyWifi?"Bluetooth & Wi-Fi":anyBt?"Bluetooth":"same Wi-Fi";
+        return count+" "+noun+" nearby · "+via;
     }
     private void nearbyListPanel(boolean together){
         LinearLayout body=column();java.util.List<NearbyDevices.Device> list=sortedNearby(together);
@@ -335,7 +368,7 @@ public class MainActivity extends Activity {
         discoveryAnchor=null;devicesArea.removeAllViews();devicesArea.setGravity(Gravity.TOP);space(devicesArea,18);
         TextView connection=text("CONNECTION",10,0xffcccccc,false);connection.setLetterSpacing(.12f);devicesArea.addView(connection);space(devicesArea,9);
         LinearLayout connectionCard=column();connectionCard.setPadding(dp(16),dp(2),dp(16),dp(2));connectionCard.setBackground(shape(0xfff6f6f8,27,Color.TRANSPARENT));
-        connectionCard.addView(settingRow("Audio transport",settings.transportMode().label,this::transportDialog));
+        connectionCard.addView(settingRow("Audio transport",settings.configuredTransportMode().label,this::transportDialog));
         connectionCard.addView(preference("Auto-reconnect","Wake and connect automatically when headphones attach.",settings.autoReconnect(),on->{settings.autoReconnect(on);if(on)ensureBluetoothPermissions(null);}));
         connectionCard.addView(preference("Sound feedback","A short sound when connected.",settings.soundFeedback(),on->settings.soundFeedback(on)));
         connectionCard.addView(settingRow("Paired computers",settings.savedComputers().size()+" saved",this::connectionDialog));devicesArea.addView(connectionCard,new LinearLayout.LayoutParams(-1,-2));space(devicesArea,18);
@@ -400,7 +433,7 @@ public class MainActivity extends Activity {
         if(failed){trustedNearby=false;}
         observedPhase=state.phase;
         boolean connected=settings.paired()&&!failed&&RelayService.isLive()&&(state.phase!=RelayState.Phase.IDLE)&&(state.phase!=RelayState.Phase.PHONE||RelayService.hasControlConnection());
-        String key=tab+":"+verifyingConnection+":"+state.phase+":"+state.detail+":"+settings.paired()+":"+trustedNearby+":"+settings.output()+":"+settings.transportMode()+":"+RelayService.bluetoothSessionActive+":"+RelayService.outputControlSupported+":"+RelayService.computerOutputSelected+":"+inFlight+":"+connected+":"+RelayService.computerVolume+":"+RelayService.groupTimingStatus+":"+RelayService.mediaControlHint+":"+RelayService.computerPlayerPaused;
+        String key=tab+":"+verifyingConnection+":"+checkingComputer+":"+state.phase+":"+state.detail+":"+settings.paired()+":"+trustedNearby+":"+settings.output()+":"+settings.configuredTransportMode()+":"+RelayService.bluetoothSessionActive+":"+RelayService.outputControlSupported+":"+RelayService.computerOutputSelected+":"+inFlight+":"+connected+":"+RelayService.computerVolume+":"+RelayService.groupTimingStatus+":"+RelayService.mediaControlHint+":"+RelayService.computerPlayerPaused;
         if(key.equals(renderedKey))return;renderedKey=key;
         for(int i=0;i<3;i++){tabs[i].setTextColor(i==tab?INK:0xffbbbbbb);tabs[i].setBackgroundColor(Color.TRANSPARENT);GlassUI.Glyph icon=new GlassUI.Glyph(i==0?"headphones":i==1?"people":"settings",i==tab?INK:0xffbbbbbb);icon.setBounds(0,0,dp(22),dp(22));tabs[i].setCompoundDrawables(null,icon,null,null);}
         moveIndicator(true);
@@ -409,8 +442,9 @@ public class MainActivity extends Activity {
         subtitle.setText(preferences?"Connection and audio.":together?(settings.groupGuest()?"Guest · "+settings.computerName():togetherHostProblem().isEmpty()?"Hosting from "+settings.computerName():"Connect a computer to host, or wait for an invitation."):failed?state.detail:connected?state.phase==RelayState.Phase.ERROR||state.phase==RelayState.Phase.HEADPHONES?state.detail:state.phase==RelayState.Phase.PLAYING?"Connected":state.phase==RelayState.Phase.CONNECTING||state.phase==RelayState.Phase.RECONNECTING?"Connecting…":"Paired":"Tap a computer to connect.");
         field.reduced=settings.reducedMotion();field.active=!preferences&&(together||!connected);field.listening=false;field.playing=state.phase==RelayState.Phase.PLAYING;field.invalidate();
         if(visible&&nearby!=null){
-            if(state.phase==RelayState.Phase.PLAYING&&tab==0)nearby.stop();
-            else if(tab!=2)nearby.ensureStarted(tab==1);
+            boolean busyRadio=tab==0&&(verifyingConnection||checkingComputer||(RelayService.isLive()&&(state.phase==RelayState.Phase.CONNECTING||state.phase==RelayState.Phase.BUFFERING||state.phase==RelayState.Phase.RECONNECTING||state.phase==RelayState.Phase.PLAYING)));
+            if(busyRadio)nearby.stop();
+            else if(tab!=2)nearby.ensureStarted(tab==1,settings.configuredTransportMode());
         }
         card.setVisibility(preferences?View.GONE:View.VISIBLE);subtitle.setVisibility(preferences||connected&&!together?View.GONE:View.VISIBLE);devicesArea.setGravity(Gravity.CENTER);
         if(preferences)settingsPage();else showDevices(together,connected);
@@ -548,17 +582,18 @@ public class MainActivity extends Activity {
     private void transportDialog() {
         RelaySettings.TransportMode[] modes = RelaySettings.TransportMode.values();
         String[] items = new String[]{
-            "Auto · Bluetooth first, Wi-Fi fallback (Recommended)",
+            "Auto · Bluetooth first, auto-switches with Wi-Fi (Recommended)",
             "Bluetooth only · Direct Mac BLE + Opus audio",
             "Wi-Fi only · Local network"
         };
-        int current = settings.transportMode().ordinal();
+        int current = settings.configuredTransportMode().ordinal();
         new GlassDialogBuilder(this).setTitle("Audio transport")
                 .setSingleChoiceItems(items, current, (dialog, which) -> {
                     RelaySettings.TransportMode chosen = modes[which];
-                    boolean changed = chosen != settings.transportMode();
+                    boolean changed = chosen != settings.configuredTransportMode();
                     settings.transportMode(chosen);
                     dialog.dismiss();
+                    if (nearby != null && tab != 2) nearby.start(tab == 1, chosen);
                     renderedKey = ""; render();
                     if (chosen.allowsBluetooth() && !BluetoothRelayTransport.hasPermissions(this)) {
                         ensureBluetoothPermissions(null);
@@ -631,7 +666,7 @@ public class MainActivity extends Activity {
     }
     private void connectionOptions() {
         new GlassDialogBuilder(this).setTitle("Connection & pairing")
-                .setItems(new String[]{settings.paired()?"Pair another computer":"Pair computer", "Audio transport (" + settings.transportMode().label + ")", "Computer address", "Bluetooth, Wi-Fi & USB setup", "Forget this computer"}, (dialog, which) -> {
+                .setItems(new String[]{settings.paired()?"Pair another computer":"Pair computer", "Audio transport (" + settings.configuredTransportMode().label + ")", "Computer address", "Bluetooth, Wi-Fi & USB setup", "Forget this computer"}, (dialog, which) -> {
                     if (which == 0) pair();
                     else if (which == 1) transportDialog();
                     else if (which == 2) editAddress();
@@ -939,14 +974,15 @@ public class MainActivity extends Activity {
         final long flow=++pairingFlow;explicitIntent.begin(flow);
         if(pairingConfirmation!=null)pairingConfirmation.cancel();pendingPairingCompletion=null;verifyingConnection=true;renderedKey="";render();
         RelaySettings.TransportMode verifyMode = ("windows".equalsIgnoreCase(code.platform) || "linux".equalsIgnoreCase(code.platform))
-                ? RelaySettings.TransportMode.WIFI : settings.transportMode();
+                ? RelaySettings.TransportMode.WIFI : settings.configuredTransportMode();
+        if(nearby!=null)nearby.stop();
         pairingConfirmation=new PairingConfirmation(this,code,verifyMode,confirmed->{
             if(flow!=pairingFlow||!explicitIntent.matches(flow)||isFinishing()||isDestroyed())return;
             if(!visible||!hasWindowFocus()){cancelExplicitConnection();return;}
             String reason = pairingConfirmation != null ? pairingConfirmation.failureMessage() : "";
             pairingConfirmation=null;verifyingConnection=false;
             if(!confirmed){explicitIntent.cancel();renderedKey="";render();if(visible)showFeedback(!reason.isEmpty() ? reason : "Couldn’t verify this computer. Keep PairIt open on your computer and check Bluetooth or Wi-Fi.");return;}
-            if(save){waitingStopFlow=flow;stopAudioForSettings();settings.pair(code);settings.groupGuest(guest);}settings.discovered(code.host,code.pin);trustedNearby=true;confirmedPin=code.pin;tab=0;nearby.invitationPort=invitations.start();nearby.start(false);renderedKey="";render();
+            if(save){waitingStopFlow=flow;stopAudioForSettings();settings.pair(code);settings.groupGuest(guest);}settings.discovered(code.host,code.pin);trustedNearby=true;confirmedPin=code.pin;tab=0;nearby.invitationPort=invitations.start();renderedKey="";render();
             pendingPairingCompletion=()->startVerifiedAudio(flow,0);showPairingCompletion();
         });
     }

@@ -13,6 +13,7 @@ struct ReceiverView: View {
     @StateObject private var invitations = ListeningInvitations()
     @AppStorage("soundFeedback") private var soundFeedback = true
     @AppStorage("trustedAutoReconnect") private var autoReconnect = true
+    @AppStorage("transportMode") private var transportMode = "auto"
     @AppStorage("groupGuestPin") private var groupGuestPin = ""
     private var isGroupGuest: Bool { !groupGuestPin.isEmpty && groupGuestPin == pairing.mac?.pin }
     @State private var computerToForget: PairedMac?
@@ -97,6 +98,13 @@ struct ReceiverView: View {
             .onChange(of: pairing.computers.map(\.pin)) { _, _ in
                 // Saved computers changed: advertise their tags so they can offer Connect.
                 nearby.computerTags = NearbyDevices.tags(tokens: pairing.computers.map(\.token), installation: RelayInstallation.identifier)
+                nearby.updateSavedMacs(pairing.computers)
+            }
+            .onChange(of: transportMode) { _, newMode in
+                if scenePhase == .active {
+                    nearby.start(mode: newMode, savedMacs: pairing.computers)
+                    syncBleDiscoveryPause()
+                }
             }
             .onChange(of: ads.ready) { _, ready in if ready { ads.appOpen.prepare() } }
             .onChange(of: ads.openingScreen) { _, opening in if !opening { confirmTrustedNearby(nearby.computers) } }
@@ -106,8 +114,9 @@ struct ReceiverView: View {
             }
             .onChange(of: receiver.phase) { _, phase in
                 if phase == .error || phase == .headphones { pairingReady = false; cancelExplicitConnection() }
+                syncBleDiscoveryPause()
             }
-            .onChange(of: tab) { _, value in if value != 0 { cancelExplicitConnection(); cancelNearbyPairing() }; updateInvitations(active: scenePhase == .active) }
+            .onChange(of: tab) { _, value in if value != 0 { cancelExplicitConnection(); cancelNearbyPairing() }; updateInvitations(active: scenePhase == .active); syncBleDiscoveryPause() }
             .sheet(isPresented: $showingMicrophone) { MicrophoneView(receiver: receiver) }
             .sheet(isPresented: $sharingApp) { AppShareSheet() }
             .safeAreaInset(edge: .bottom, spacing: 8) {
@@ -127,7 +136,7 @@ struct ReceiverView: View {
                 invitations.canHost = { togetherHostProblem.isEmpty }
                 // Start consent and the ad SDK at once, so the launch ad request goes out immediately.
                 ads.start()
-                updates.check(); nearby.start(); updateInvitations(active: scenePhase == .active)
+                updates.check(); nearby.start(mode: transportMode, savedMacs: pairing.computers); syncBleDiscoveryPause(); updateInvitations(active: scenePhase == .active)
                 if scenePhase == .active { prepareOpeningAds() }
                 #if DEBUG
                 if ProcessInfo.processInfo.arguments.contains("--preview-microphone") { showingMicrophone = true }
@@ -138,7 +147,7 @@ struct ReceiverView: View {
             .onDisappear { invitations.stop(); nearby.stop(); cancelExplicitConnection(); cancelNearbyPairing(); confirmationTask?.cancel() }
             .overlay { if ads.launchLoading { LaunchLoadingView() } }
             .onChange(of: scenePhase) { _, phase in
-                if phase == .active { if receiver.phase == .idle { attemptedPin = nil }; updates.checkOnForeground(); nearby.start(); updateInvitations(active: true); prepareOpeningAds() }
+                if phase == .active { if receiver.phase == .idle { attemptedPin = nil }; updates.checkOnForeground(); nearby.start(mode: transportMode, savedMacs: pairing.computers); syncBleDiscoveryPause(); updateInvitations(active: true); prepareOpeningAds() }
                 else { if phase == .background { ads.appOpen.background() } else { ads.appOpen.pause() }; invitations.stop(); nearby.stop(); cancelNearbyPairing(); if !ads.fullscreenActive { cancelExplicitConnection() }; confirmationTask?.cancel() }
             }
     }
@@ -209,19 +218,25 @@ struct ReceiverView: View {
     private func cancelNearbyPairing() {
         nearbyRequest?.cancel(); nearbyRequest = nil; requestingPairing = false
     }
+    private func syncBleDiscoveryPause() {
+        let busy = tab != 0 || checkingComputer || connecting || receiver.phase.macSelected
+        if busy { nearby.pauseBluetoothDiscovery() }
+        else { nearby.resumeBluetoothDiscovery() }
+    }
     private func selectComputer(_ device: NearbyDevices.Device) {
-        guard !disconnecting, !checkingComputer, let pin = device.pin, let host = device.host else { return }
+        guard !disconnecting, !checkingComputer, let pin = device.pin else { return }
+        guard device.viaBluetooth || device.host != nil else { return }
         if isGroupGuest && pin != pairing.mac?.pin { connectionNotice = togetherHostProblem; return }
         if receiver.phase.macSelected && pin == pairing.mac?.pin { return }
-        checkingComputer = true; connectionNotice = "Checking computer…"
+        checkingComputer = true; nearby.pauseBluetoothDiscovery(); connectionNotice = "Checking computer…"
         Task { @MainActor in
-            let status = await ComputerOccupancy.check(pin: pin, host: host)
+            let status = await ComputerOccupancy.check(pin: pin, host: device.host, platform: device.platform)
             checkingComputer = false
-            guard scenePhase == .active, tab == 0 else { return }
+            guard scenePhase == .active, tab == 0 else { syncBleDiscoveryPause(); return }
             connectionNotice = ""
-            if status.count > 0 { occupiedComputer = device.name + " is connected to " + (status.names.isEmpty ? "another phone" : status.names); return }
-            if let mac = pairing.savedComputer(pin: pin) { selectSavedComputer(mac, host: host) }
-            else { requestNearbyPairing(device, named: status.count >= 0) }
+            if status.count > 0 { syncBleDiscoveryPause(); occupiedComputer = device.name + " is connected to " + (status.names.isEmpty ? "another phone" : status.names); return }
+            if let mac = pairing.savedComputer(pin: pin) { selectSavedComputer(mac, host: device.host) }
+            else { syncBleDiscoveryPause(); requestNearbyPairing(device, named: status.count >= 0) }
         }
     }
     private func selectSavedComputer(_ mac: PairedMac, host: String? = nil) {
@@ -269,18 +284,24 @@ struct ReceiverView: View {
         let intent = explicitIntent
         attemptedPin = mac.pin
         confirmationTask = Task { @MainActor in
+            nearby.pauseBluetoothDiscovery()
             if !isGroupGuest && [.idle, .error].contains(receiver.phase) {
-                let status = await ComputerOccupancy.check(pin: mac.pin, host: host ?? mac.host)
-                guard !Task.isCancelled, intent == explicitIntent, scenePhase == .active else { return }
+                let status = await ComputerOccupancy.check(pin: mac.pin, host: host ?? mac.host, platform: mac.platform ?? "")
+                guard !Task.isCancelled, intent == explicitIntent, scenePhase == .active else { syncBleDiscoveryPause(); return }
                 if status.count > 0 {
                     occupiedComputer = mac.displayName + " is connected to " + (status.names.isEmpty ? "another phone" : status.names)
-                    cancelExplicitConnection(); confirmationTask = nil; return
+                    cancelExplicitConnection(); confirmationTask = nil; syncBleDiscoveryPause(); return
                 }
             }
             let verified = await PairingConfirmation.confirm(mac, hostOverride: host)
-            guard !Task.isCancelled, intent == explicitIntent, scenePhase == .active, pairing.mac?.pin == mac.pin else { return }
+            guard !Task.isCancelled, intent == explicitIntent, scenePhase == .active, pairing.mac?.pin == mac.pin else { syncBleDiscoveryPause(); return }
             confirmationTask = nil
-            guard verified else { connectionNotice = "Computer unavailable. Keep PairIt open on the same Wi-Fi."; cancelExplicitConnection(); return }
+            guard verified else {
+                connectionNotice = transportMode == "bluetooth"
+                    ? "Mac unavailable. Keep Bluetooth on and PairIt open on your Mac."
+                    : "Computer unavailable. Keep PairIt open and check Bluetooth or Wi-Fi."
+                cancelExplicitConnection(); syncBleDiscoveryPause(); return
+            }
             pairingReady = true
             guard tab == 0, sheet == nil else { return }
             receiver.connect()
@@ -289,7 +310,7 @@ struct ReceiverView: View {
     private func confirmTrustedNearby(_ computers: [NearbyDevices.Device]) {
         guard !disconnecting, autoReconnect, tab == 0, sheet == nil, nearbyRequest == nil, scenePhase == .active, !ads.openingScreen, !AudioPresentationGate.isPresenting,
               receiver.phase == .idle, let mac = pairing.mac, attemptedPin != mac.pin,
-              let device = computers.first(where: { $0.pin == mac.pin }) else { return }
+              let device = computers.first(where: { $0.pin == mac.pin && $0.viaWifi }) else { return }
         confirm(mac, host: pairing.hostOverride ?? device.host)
     }
     private func confirm(_ mac: PairedMac, host: String?) {
@@ -335,11 +356,11 @@ struct ReceiverView: View {
                     if receiver.phase == .headphones { AudioRoutePicker().frame(width: 44, height: 44).background(.white, in: Circle()) }
                 }
             }
-            Text(nearby.computers.isEmpty ? "Open PairIt on your computer on the same Wi-Fi." : "Tap a computer to connect.")
+            Text(nearby.computers.isEmpty ? discoveryEmptySubtitle : "Tap a computer to connect.")
                 .font(.subheadline).foregroundStyle(.white.opacity(0.75)).frame(maxWidth: .infinity, alignment: .leading)
             if nearby.computers.isEmpty {
                 Image(systemName: "laptopcomputer").font(.system(size: 40, weight: .light))
-                Text("Looking for computers…").font(.subheadline)
+                Text(discoveryEmptyTitle).font(.subheadline)
             } else {
                 let list = sortedNearby(together: false)
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible()), count: list.count == 1 ? 1 : 2), spacing: 18) {
@@ -357,7 +378,7 @@ struct ReceiverView: View {
                 Text(NearbyDevices.localName + " (you)").font(.caption)
             }
             if !nearby.computers.isEmpty {
-                Text("\(nearby.computers.count) \(nearby.computers.count == 1 ? "computer" : "computers") nearby · same Wi-Fi").font(.caption)
+                Text(discoveryFooterText).font(.caption)
             }
             VStack(alignment: .leading, spacing: 10) {
                 HStack(spacing: 10) {
@@ -390,7 +411,7 @@ struct ReceiverView: View {
             Spacer(minLength: 0)
             if connecting { ProgressView().tint(.white).scaleEffect(1.3).frame(height: 110) }
             else { ListeningVisual(playing: receiver.phase == .playing && !receiver.computerPlayerPaused, computer: receiver.computerOutput, reduceMotion: reduced) }
-            Text(connecting ? "Connecting…" : receiver.phase == .playing && receiver.computerPlayerPaused ? "Paused on computer · press play on your earphones" : receiver.phase == .playing ? "Listening through your phone" : receiver.phase == .computerOutput ? "Playing on computer" : pairingReady && receiver.phase == .idle ? "Paired" : receiver.title)
+            Text(connecting ? "Connecting…" : receiver.phase == .playing && receiver.computerPlayerPaused ? "Paused on computer · press play on your earphones" : receiver.phase == .playing ? (receiver.usingBluetooth ? "Listening via Bluetooth" : "Listening via Wi-Fi") : receiver.phase == .computerOutput ? "Playing on computer" : pairingReady && receiver.phase == .idle ? "Paired" : receiver.title)
                 .font(.subheadline).multilineTextAlignment(.center)
             Spacer(minLength: 0)
             VStack(spacing: 12) {
@@ -436,7 +457,7 @@ struct ReceiverView: View {
         HStack(spacing: 8) {
             Button {
                 if connected { receiver.refreshAudio() }
-                else { nearby.stop(); nearby.start(); connectionNotice = "Looking for nearby computers…" }
+                else { nearby.stop(); nearby.start(mode: transportMode, savedMacs: pairing.computers); syncBleDiscoveryPause(); connectionNotice = "Looking for nearby computers…" }
             } label: {
                 Label(connected ? "Refresh audio" : "Refresh nearby", systemImage: "arrow.clockwise")
                     .font(.caption).frame(maxWidth: .infinity, minHeight: 48)
@@ -553,10 +574,35 @@ struct ReceiverView: View {
         guard same.count > 1, let index = same.firstIndex(where: { $0.id == device.id }) else { return device.name }
         return device.name + " · \(index + 1)"
     }
+    private var discoveryEmptyTitle: String {
+        if transportMode == "bluetooth" {
+            return nearby.bluetoothNotice.isEmpty ? "Looking for your Mac…" : nearby.bluetoothNotice
+        }
+        return "Looking for computers…"
+    }
+    private var discoveryEmptySubtitle: String {
+        switch transportMode {
+        case "bluetooth": return "Open PairIt on your Mac with Bluetooth on."
+        case "wifi": return "Open PairIt on your computer on the same Wi-Fi."
+        default: return "Open PairIt on your computer (Bluetooth or Wi-Fi)."
+        }
+    }
+    private var discoveryFooterText: String {
+        let count = nearby.computers.count
+        let anyBt = nearby.computers.contains(where: \.viaBluetooth)
+        let anyWifi = nearby.computers.contains(where: \.viaWifi)
+        let noun = transportMode == "bluetooth" ? (count == 1 ? "Mac" : "Macs") : (count == 1 ? "computer" : "computers")
+        let via = (anyBt && anyWifi) ? "Bluetooth & Wi-Fi" : (anyBt ? "Bluetooth" : "same Wi-Fi")
+        return "\(count) \(noun) nearby · \(via)"
+    }
     private func nearbyDetail(_ device: NearbyDevices.Device, together: Bool) -> String {
         let platform = ["macos": "Mac", "windows": "Windows", "linux": "Linux", "ios": "iPhone", "android": "Android"][device.platform] ?? (together ? "Phone" : "Computer")
         guard !together, let pin = device.pin else { return platform }
-        return pin == pairing.mac?.pin ? "Paired" : pairing.savedComputer(pin: pin) != nil ? "Saved" : platform
+        let base = pin == pairing.mac?.pin ? "Paired" : pairing.savedComputer(pin: pin) != nil ? "Saved" : platform
+        if device.viaBluetooth && device.viaWifi { return base + " · BT & Wi-Fi" }
+        if device.viaBluetooth { return base + " · Bluetooth" }
+        if device.viaWifi && base != platform { return base + " · Wi-Fi" }
+        return base
     }
     private func chooseNearby(_ device: NearbyDevices.Device, together: Bool) {
         if together { invitePhone(device) } else { selectComputer(device) }
@@ -676,6 +722,17 @@ struct ReceiverView: View {
                             computerToForget = computer
                         } label: { Image(systemName: "minus.circle").frame(width: 44, height: 44) }.disabled(disconnecting).accessibilityLabel("Forget " + computer.displayName)
                     }.frame(minHeight: 44)
+                }
+                Divider()
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Audio transport").font(.subheadline.weight(.medium))
+                    Picker("Audio transport", selection: $transportMode) {
+                        Text("Auto").tag("auto")
+                        Text("Bluetooth").tag("bluetooth")
+                        Text("Wi-Fi").tag("wifi")
+                    }.pickerStyle(.segmented)
+                    Text(transportMode == "bluetooth" ? "Direct Mac Bluetooth only." : transportMode == "wifi" ? "Local Wi-Fi only." : "Bluetooth first; switches automatically with Wi-Fi as you move.")
+                        .font(.caption2).foregroundStyle(RelayPalette.secondary)
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 4) {

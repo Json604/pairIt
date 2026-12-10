@@ -42,11 +42,14 @@ final class RelaySettings {
     void soundFeedback(boolean value) { prefs.edit().putBoolean("sound_feedback",value).apply(); }
     boolean autoReconnect() { return prefs.getBoolean("auto_reconnect", true); }
     void autoReconnect(boolean value) { prefs.edit().putBoolean("auto_reconnect",value).apply(); if(!value)outputRecovery(false); }
+    TransportMode configuredTransportMode() {
+        return TransportMode.from(prefs.getString("transport_mode", TransportMode.AUTO.name()));
+    }
     TransportMode transportMode() {
         // Bluetooth L2CAP gateway is a macOS companion feature; Windows/Linux default to Wi-Fi unless overridden.
         String p = platform().toLowerCase(Locale.US);
         if ("windows".equals(p) || "linux".equals(p)) return TransportMode.WIFI;
-        return TransportMode.from(prefs.getString("transport_mode", TransportMode.AUTO.name()));
+        return configuredTransportMode();
     }
     void transportMode(TransportMode mode) {
         prefs.edit().putString("transport_mode", (mode == null ? TransportMode.AUTO : mode).name()).apply();

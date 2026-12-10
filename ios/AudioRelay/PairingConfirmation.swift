@@ -8,14 +8,17 @@ final class PairingConfirmation {
     private let port: NWEndpoint.Port
     private let queue = DispatchQueue(label: "pairit.pairing.confirmation")
     private var connection: NWConnection?
+    private var bluetoothClient: BluetoothRelayClient?
     private var timer: DispatchSourceTimer?
     private var reply = Data()
     private var completion: ((Bool) -> Void)?
     private let request: String
     private let expected: Data
+    private let hostOverrideExplicit: Bool
 
     init(computer: PairedMac, hostOverride: String? = nil, port: UInt16 = 5002, request: String = " PAIR1", expected: String = "OK PAIR1") {
         self.computer = computer; host = hostOverride ?? computer.host
+        self.hostOverrideExplicit = hostOverride != nil && !hostOverride!.isEmpty && hostOverride != computer.host
         self.port = NWEndpoint.Port(rawValue: port) ?? 5002
         self.request = request; self.expected = Data((expected + "\n").utf8)
     }
@@ -50,22 +53,52 @@ final class PairingConfirmation {
     /// Read-only pinned-TLS check that the paired computer is awake, sharing, and has a free slot.
     /// Does not start computer capture or touch iOS AVAudioSession.
     static func probeAvailable(_ computer: PairedMac, hostOverride: String? = nil, timeoutSeconds: Double = 2.5) async -> Bool {
+        let mode = UserDefaults.standard.string(forKey: "transportMode") ?? "auto"
+        let platform = (computer.platform ?? "").lowercased()
+        let macPlatform = platform.isEmpty || platform == "macos" || platform == "mac"
+        #if os(iOS) && !targetEnvironment(simulator)
+        if hostOverride == nil && (mode == "auto" || mode == "bluetooth") && macPlatform {
+            if await probeBluetoothAvailable(pin: computer.pin, timeoutSeconds: max(3.5, timeoutSeconds)) {
+                return true
+            }
+            if mode == "bluetooth" { return false }
+        }
+        #endif
+        return await probeWifiAvailable(computer, hostOverride: hostOverride, timeoutSeconds: timeoutSeconds)
+    }
+
+    static func probeWifiAvailable(_ computer: PairedMac, hostOverride: String? = nil, timeoutSeconds: Double = 2.5) async -> Bool {
         let targetHost = hostOverride ?? computer.host
-        guard PairedMac.validHost(targetHost) else { return false }
-        let direct = await probeEndpoint(.hostPort(host: .init(targetHost), port: 5002), pin: computer.pin, timeoutSeconds: timeoutSeconds)
-        if direct {
-            setCachedEndpoint(nil, forPin: computer.pin)
-            return true
+        if PairedMac.validHost(targetHost) {
+            let direct = await probeEndpoint(.hostPort(host: .init(targetHost), port: 5002), pin: computer.pin, timeoutSeconds: timeoutSeconds)
+            if direct {
+                setCachedEndpoint(nil, forPin: computer.pin)
+                return true
+            }
         }
         if hostOverride != nil { return false }
         // If DHCP moved the computer, look up its Bonjour service briefly and cache it for RelayTransport.
-        guard let bonjour = await discoverComputerEndpoint(pin: computer.pin, timeoutSeconds: 2.5) else { return false }
+        guard let bonjour = await discoverComputerEndpoint(pin: computer.pin, timeoutSeconds: 2.0) else { return false }
         let ok = await probeEndpoint(bonjour, pin: computer.pin, timeoutSeconds: timeoutSeconds)
         if ok {
             setCachedEndpoint(bonjour, forPin: computer.pin)
         }
         return ok
     }
+
+    #if os(iOS) && !targetEnvironment(simulator)
+    private static func probeBluetoothAvailable(pin: String, timeoutSeconds: Double) async -> Bool {
+        let bt = BluetoothRelayClient(expectedPin: pin)
+        let localPort: UInt16? = await withCheckedContinuation { continuation in
+            bt.openLoopbackPort(timeoutSeconds: timeoutSeconds) { port in
+                continuation.resume(returning: port)
+            }
+        }
+        defer { bt.close() }
+        guard let localPort, let nwPort = NWEndpoint.Port(rawValue: localPort) else { return false }
+        return await probeEndpoint(.hostPort(host: "127.0.0.1", port: nwPort), pin: pin, timeoutSeconds: 2.0)
+    }
+    #endif
     private static func probeEndpoint(_ endpoint: NWEndpoint, pin: String, timeoutSeconds: Double) async -> Bool {
         await withCheckedContinuation { continuation in
             let queue = DispatchQueue(label: "pairit.status.probe")
@@ -152,39 +185,82 @@ final class PairingConfirmation {
         queue.async { [self] in
             guard connection == nil, timer == nil else { completion(false); return }
             self.completion = completion
+            let mode = UserDefaults.standard.string(forKey: "transportMode") ?? "auto"
+            let platform = (computer.platform ?? "").lowercased()
+            let macPlatform = platform.isEmpty || platform == "macos" || platform == "mac"
             let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + 4)
+            #if os(iOS) && !targetEnvironment(simulator)
+            let timeoutSec: Double = (!hostOverrideExplicit && (mode == "auto" || mode == "bluetooth") && macPlatform) ? 8 : 4
+            #else
+            let timeoutSec: Double = 4
+            #endif
+            timer.schedule(deadline: .now() + timeoutSec)
             // Retain this one-shot probe until its bounded completion, including
             // when the pairing sheet is dismissed before the network replies.
             timer.setEventHandler { [self] in finish(false) }
             self.timer = timer; timer.resume()
-            let current = NWConnection(host: .init(host), port: port,
-                                       using: RelaySecurity.parameters(pin: computer.pin, queue: queue))
-            connection = current
-            current.stateUpdateHandler = { [weak self, weak current] state in
-                guard let self, let current, self.connection === current else { return }
-                switch state {
-                case .ready:
-                    current.send(content: Data((self.computer.token + self.request + "\n").utf8), completion: .contentProcessed { [weak self] error in
-                        guard let self else { return }
-                        if error != nil { self.finish(false) } else { self.receive() }
-                    })
-                case .failed, .cancelled: self.finish(false)
-                default: break
+            #if os(iOS) && !targetEnvironment(simulator)
+            if !hostOverrideExplicit && (mode == "auto" || mode == "bluetooth") && macPlatform {
+                let bt = BluetoothRelayClient(expectedPin: computer.pin)
+                bluetoothClient = bt
+                bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 6.0 : 4.0) { [weak self] localPort in
+                    guard let self else { return }
+                    self.queue.async {
+                        guard self.completion != nil else { bt.close(); return }
+                        if let localPort, let nwPort = NWEndpoint.Port(rawValue: localPort) {
+                            self.openTls(endpoint: .hostPort(host: "127.0.0.1", port: nwPort), fallbackWifi: mode == "auto")
+                        } else {
+                            self.bluetoothClient = nil
+                            if mode == "auto" && PairedMac.validHost(self.host) {
+                                self.openTls(endpoint: .hostPort(host: .init(self.host), port: self.port), fallbackWifi: false)
+                            } else {
+                                self.finish(false)
+                            }
+                        }
+                    }
                 }
+                return
             }
-            current.start(queue: queue)
+            #endif
+            guard PairedMac.validHost(host) else { finish(false); return }
+            openTls(endpoint: .hostPort(host: .init(host), port: port), fallbackWifi: false)
         }
     }
-    private func receive() {
+    private func openTls(endpoint: NWEndpoint, fallbackWifi: Bool) {
+        let current = NWConnection(to: endpoint, using: RelaySecurity.parameters(pin: computer.pin, queue: queue))
+        connection = current
+        current.stateUpdateHandler = { [weak self, weak current] state in
+            guard let self, let current, self.connection === current else { return }
+            switch state {
+            case .ready:
+                current.send(content: Data((self.computer.token + self.request + "\n").utf8), completion: .contentProcessed { [weak self] error in
+                    guard let self else { return }
+                    if error != nil { self.handleFailure(fallbackWifi: fallbackWifi) } else { self.receive(fallbackWifi: fallbackWifi) }
+                })
+            case .failed, .cancelled: self.handleFailure(fallbackWifi: fallbackWifi)
+            default: break
+            }
+        }
+        current.start(queue: queue)
+    }
+    private func handleFailure(fallbackWifi: Bool) {
+        if fallbackWifi && PairedMac.validHost(host) {
+            bluetoothClient?.close(); bluetoothClient = nil
+            connection?.stateUpdateHandler = nil; connection?.cancel(); connection = nil
+            reply.removeAll()
+            openTls(endpoint: .hostPort(host: .init(host), port: port), fallbackWifi: false)
+        } else {
+            finish(false)
+        }
+    }
+    private func receive(fallbackWifi: Bool) {
         guard let current = connection else { return }
         current.receive(minimumIncompleteLength: 1, maximumLength: 64) { [weak self, weak current] data, _, ended, error in
             guard let self, let current, self.connection === current else { return }
             if let data { self.reply.append(data) }
             guard self.reply.count <= 64 else { self.finish(false); return }
             if self.reply.contains(10) { self.finish(self.reply == self.expected); return }
-            if ended || error != nil { self.finish(false); return }
-            self.receive()
+            if ended || error != nil { self.handleFailure(fallbackWifi: fallbackWifi) } else { self.receive(fallbackWifi: fallbackWifi) }
         }
     }
     private func finish(_ confirmed: Bool) {
@@ -192,6 +268,7 @@ final class PairingConfirmation {
         completion = nil
         timer?.setEventHandler {}; timer?.cancel(); timer = nil
         connection?.stateUpdateHandler = nil; connection?.cancel(); connection = nil
+        bluetoothClient?.close(); bluetoothClient = nil
         reply.removeAll(); complete(confirmed)
     }
 }

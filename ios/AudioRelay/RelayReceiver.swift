@@ -43,6 +43,7 @@ final class RelayReceiver: ObservableObject {
     @Published private(set) var modeNote = ""
     @Published private(set) var supportsOutputControl = false
     @Published private(set) var computerOutput = false
+    @Published private(set) var usingBluetooth = false
     let pairing = PairingStore()
     var supportsVideoCompensation: Bool { pairing.mac?.platform != "windows" && pairing.mac?.platform != "linux" }
     private let queue = DispatchQueue(label: "relay.iphone.playback", qos: .userInitiated)
@@ -464,6 +465,12 @@ final class RelayReceiver: ObservableObject {
                 DispatchQueue.main.async {
                     guard let self, self.connectionGeneration == connectionTicket else { return }
                     self.computerDisconnected()
+                }
+            }
+            transport.onTransportChanged = { [weak self, weak transport] bluetooth in
+                DispatchQueue.main.async {
+                    guard let self, let transport, self.transport === transport, self.connectionGeneration == connectionTicket else { return }
+                    self.usingBluetooth = bluetooth
                 }
             }
             transport.setPhoneVolume(volume)
