@@ -16,37 +16,11 @@ final class RelayConnection {
         return socket instanceof PinnedSocket && ((PinnedSocket) socket).bluetooth;
     }
 
-    static void requestBluetoothRssi(Socket socket) {
-        if (socket instanceof PinnedSocket) {
-            Socket raw = ((PinnedSocket) socket).raw;
-            if (raw instanceof BluetoothRelayBridge) {
-                ((BluetoothRelayBridge) raw).requestRssi();
-            }
-        }
-    }
-
-    static int latestBluetoothRssi(Socket socket) {
-        if (socket instanceof PinnedSocket) {
-            Socket raw = ((PinnedSocket) socket).raw;
-            if (raw instanceof BluetoothRelayBridge) {
-                return ((BluetoothRelayBridge) raw).latestRssi();
-            }
-        }
-        return Integer.MIN_VALUE;
-    }
-
     static Socket open(Context context, String host, RelaySettings settings, boolean microphone,
                        Consumer<Socket> opened) throws Exception {
-        return open(context, host, settings, microphone, null, opened);
-    }
-
-    static Socket open(Context context, String host, RelaySettings settings, boolean microphone,
-                       RelaySettings.TransportMode modeOverride, Consumer<Socket> opened) throws Exception {
         if (!settings.paired()) throw new IOException("Pair a computer first");
         String role = microphone ? " MIC1" : "";
-        RelaySettings.TransportMode mode = microphone
-                ? RelaySettings.TransportMode.WIFI
-                : (modeOverride != null ? modeOverride : settings.transportMode());
+        RelaySettings.TransportMode mode = microphone ? RelaySettings.TransportMode.WIFI : settings.transportMode();
         return openWithTransport(context, host, 5002, settings.pin(), settings.token() + role, mode, 4500, true, opened);
     }
 

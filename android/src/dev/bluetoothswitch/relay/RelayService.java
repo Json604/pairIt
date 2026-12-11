@@ -36,11 +36,6 @@ public class RelayService extends Service {
     private final Handler main = new Handler(Looper.getMainLooper());
     private final AtomicInteger generation = new AtomicInteger();
     private final AtomicReference<Socket> openingSocket = new AtomicReference<>();
-    private final TransportRoamer roamer = new TransportRoamer();
-    private final java.util.concurrent.atomic.AtomicBoolean roamProbeActive = new java.util.concurrent.atomic.AtomicBoolean();
-    private volatile RelaySettings.TransportMode nextTransportOverride;
-    private volatile boolean silentTransportSwitch;
-    private volatile boolean lastConnectWasSilentSwitch;
     private volatile boolean running, requestedMac, focusGranted;
     private volatile Socket socket;
     private volatile AudioTrack activeTrack;
@@ -1173,19 +1168,11 @@ public class RelayService extends Service {
                 String discovered = discovery.host;
                 if (discovered != null && !discovered.isEmpty()) settings.discovered(discovered, settings.pin());
                 String host = settings.connectionHost(discovered);
-                final RelaySettings.TransportMode modeOverride = nextTransportOverride;
-                nextTransportOverride = null;
-                final boolean wasSilentSwitch = silentTransportSwitch;
-                boolean connectedOverBt = false;
-                try (Socket connection = RelayConnection.open(this, host, settings, false, modeOverride, openingSocket::set)) {
+                try (Socket connection = RelayConnection.open(this, host, settings, false, openingSocket::set)) {
                     openingSocket.set(null);
                     boolean overBt = RelayConnection.isBluetoothSocket(connection);
-                    connectedOverBt = overBt;
                     if (!running || userStopped || (!overBt && (attemptNetwork != networkRevision || !networkAvailable))) continue;
                     bluetoothSessionActive = overBt;
-                    lastConnectWasSilentSwitch = wasSilentSwitch;
-                    silentTransportSwitch = false;
-                    roamer.onSessionStarted(overBt, SystemClock.elapsedRealtime());
                     if (!overBt && RelaySettings.validHost(host)) settings.discovered(host, settings.pin());
                     resumeWhenQuietAfterReconnect = connections > 0 && !requestedMac && parkedIntent == RelayHandoff.Intent.PHONE;
                     socket = connection; connections++; profileReady = false;
@@ -1218,20 +1205,6 @@ public class RelayService extends Service {
                     openingSocket.set(null);
                     bluetoothSessionActive = false;
                     if (!running) break;
-                    if (silentTransportSwitch) {
-                        // Intentional Auto BT <-> Wi-Fi roaming switch closed the active socket.
-                        failures = 0;
-                        continue;
-                    }
-                    if (wasSilentSwitch && modeOverride == RelaySettings.TransportMode.BLUETOOTH
-                            && settings.transportMode() == RelaySettings.TransportMode.AUTO) {
-                        // Wi-Fi -> BT return probe could not complete L2CAP; bounce straight back to Wi-Fi silently.
-                        roamer.onBluetoothReturnFailed(SystemClock.elapsedRealtime());
-                        nextTransportOverride = RelaySettings.TransportMode.WIFI;
-                        silentTransportSwitch = true;
-                        failures = 0;
-                        continue;
-                    }
                     Log.w(TAG, "Connection interrupted: " + error.getClass().getSimpleName() + " (" + error.getMessage() + ")");
                     if (error instanceof PcmInbox.GroupFull) {
                         main.post(() -> pausePlayback(RelayState.Phase.ERROR, "Listening group is full", "Four phones are already connected. Disconnect one phone, then tap Connect again."));
@@ -1243,16 +1216,6 @@ public class RelayService extends Service {
                         main.post(this::loseOutput);
                     } else if (outputRecovery.waiting()) {
                         // Socket closed deliberately while waiting for external output.
-                    } else if (connectedOverBt && settings.transportMode() == RelaySettings.TransportMode.AUTO
-                            && roamer.preferWifiAfterBluetoothDrop(SystemClock.elapsedRealtime())
-                            && (networkAvailable || hasLocalNetwork(this))) {
-                        // Bluetooth dropped at edge of range; switch straight to Wi-Fi without an 8.5 s BT retry.
-                        Log.i(TAG, "ROAM BT dropped at weak signal -> immediate Wi-Fi fallback");
-                        roamer.onSwitchingToWifi(SystemClock.elapsedRealtime());
-                        nextTransportOverride = RelaySettings.TransportMode.WIFI;
-                        silentTransportSwitch = true;
-                        failures = 0;
-                        continue;
                     } else if (requestedMac || reconnectable()) {
                         failures++;
                         if (!reconnectable()) {
@@ -1276,7 +1239,7 @@ public class RelayService extends Service {
                 } finally {
                     openingSocket.set(null);
                     bluetoothSessionActive = false;
-                    if (!silentTransportSwitch) main.post(this::endListeningFeedback);
+                    main.post(this::endListeningFeedback);
                     socket = null; handoff = null;
                     outputControlSupported = false; computerOutputSelected = false;
                     if (!requestedMac && !reconnectable()) {
@@ -1290,7 +1253,6 @@ public class RelayService extends Service {
                         break;
                     }
                 }
-                if (silentTransportSwitch) continue;
                 long until = SystemClock.elapsedRealtime() + Math.min(4000, 400L << Math.min(failures, 3));
                 while (running && (requestedMac || reconnectable()) && SystemClock.elapsedRealtime() < until && attemptNetwork == networkRevision) {
                     LockSupport.parkNanos(50_000_000L);
@@ -1333,7 +1295,7 @@ public class RelayService extends Service {
         // Bluetooth L2CAP + Opus runs at Reliable 320 ms cushion to absorb BLE connection-interval bursts cleanly.
         InteractivePlayback interactive = (!overBluetooth && interactiveMode) ? new InteractivePlayback() : null;
         boolean learning = interactive != null;
-        long previousSequence = -1, writtenFrames = 0, lastReport = 0, started = 0, lastPacketAtNs = 0, routeMismatchSince = 0, lastRoamCheckAt = SystemClock.elapsedRealtime();
+        long previousSequence = -1, writtenFrames = 0, lastReport = 0, started = 0, lastPacketAtNs = 0, routeMismatchSince = 0;
         boolean playing = false, routeConfigured = false, wasComputerPaused = false, trackUnmuted = false;
         PlaybackBuffer policy = new PlaybackBuffer();
         PlayoutTiming timing = new PlayoutTiming();
@@ -1380,13 +1342,6 @@ public class RelayService extends Service {
                     if (learning && interactive != null) interactive.timedOut();
                     if (canPlay() && track == null && state.phase != RelayState.Phase.BUFFERING)
                         publish(RelayState.Phase.BUFFERING, "Waiting for computer audio", "Play a video or music on your computer.");
-                    long roamNow = SystemClock.elapsedRealtime();
-                    if (roamNow - lastRoamCheckAt >= 2000L) {
-                        lastRoamCheckAt = roamNow;
-                        long stallMs = (playing && !computerPlayerPaused && lastPacketAtNs != 0L)
-                                ? Math.max(0L, (System.nanoTime() - lastPacketAtNs) / 1_000_000L) : 0L;
-                        checkAutoRoam(connection, overBluetooth, inbox, stallMs, roamNow);
-                    }
                     continue;
                 }
                 if (!canPlay() || !control.readyForAudio()) { inbox.clear(); continue; }
@@ -1480,7 +1435,6 @@ public class RelayService extends Service {
                     boolean starved = currentUnderruns > underruns + 1 && inbox.queuedPackets() == 0;
                     if (majorDiscontinuity || starved) {
                         timing.recoveries++;
-                        if (overBluetooth) roamer.recordRecovery(SystemClock.elapsedRealtime());
                         if (interactiveMode && interactive != null) interactive.recovery();
                         // Re-anchor smoothly without discarding valid packets unless queue overflowed.
                         track.pause(); track.flush(); track.setPlaybackRate(rate);
@@ -1567,10 +1521,6 @@ public class RelayService extends Service {
                     Log.i(TAG, "VIDEO_TIMING estimateMs=" + videoDelay + " transport=" + (overBluetooth ? "bt" : "wifi") + " correctionMs=" + settings.profileCorrection(activeProfileKey));
                 }
                 long now = SystemClock.elapsedRealtime();
-                if (now - lastRoamCheckAt >= 2000L) {
-                    lastRoamCheckAt = now;
-                    checkAutoRoam(connection, overBluetooth, inbox, 0L, now);
-                }
                 if (now - started > 3000 && timing.correctionDue()) {
                     int corrected;
                     if (inbox.presentationTargetMs > 0 && outputDelayMs >= 0) {
@@ -1602,12 +1552,8 @@ public class RelayService extends Service {
                         double presented = stamp.framePosition + (System.nanoTime() - stamp.nanoTime) * rate / 1e9;
                         backlog = String.format(Locale.US, "%.1f ms", (writtenFrames - presented) * 1000.0 / rate);
                     }
-                    String transportDiag = activeTransportLabel;
-                    if (overBluetooth && TransportRoamer.validRssi(roamer.lastRssi())) {
-                        transportDiag += " (" + roamer.lastRssi() + " dBm)";
-                    }
                     diagnostics = String.format(Locale.US, "Transport: %s\nRoute: %s\nSample rate: %d Hz\nReceived: %.1f s\nSender gaps: %d\nUnderruns: %d\nAutomatic recoveries: %d\nManual refreshes: %d\nConnections: %d\nQueued packets: %d\nDiscarded packets: %d\nArrival variation: %.1f ms\nClock RTT: %.1f ms\nCapture age: %.1f ms\nOutput backlog estimate: %s\nTrack buffer: %d frames\nPlayback rate: %d Hz\nNetwork prefill: %d ms\n\nSoftware counters; not an acoustic latency measurement.",
-                            transportDiag, headphoneName, rate, inbox.framesReceived / (double) rate,
+                            activeTransportLabel, headphoneName, rate, inbox.framesReceived / (double) rate,
                             inbox.sequenceGaps, track.getUnderrunCount(), timing.recoveries, manualResyncs, connections,
                             inbox.queuedPackets(), inbox.discarded, inbox.arrivalVariationMillis(packet), inbox.clockRoundTripMillis(), (System.nanoTime() - packet.capturedAt - inbox.clockOffset()) / 1e6, backlog,
                             track.getBufferSizeInFrames(), track.getPlaybackRate(), cushionMs);
@@ -1622,72 +1568,6 @@ public class RelayService extends Service {
             activeTrack = null;
             releaseTrack(track);
             try { connection.close(); } finally { reader.interrupt(); reader.join(1500); }
-        }
-    }
-
-    /** Evaluates Auto mode Bluetooth <-> Wi-Fi roaming without blocking playback. */
-    private void checkAutoRoam(Socket connection, boolean overBluetooth, PcmInbox inbox, long activeStallMs, long nowMs) {
-        if (!running || userStopped || socket != connection || !canPlay() || computerOutputSelected) return;
-        if (settings.transportMode() != RelaySettings.TransportMode.AUTO) return;
-        boolean solo = inbox.presentationListeners < 2;
-        if (overBluetooth) {
-            RelayConnection.requestBluetoothRssi(connection);
-            roamer.observeBluetoothRssi(RelayConnection.latestBluetoothRssi(connection), nowMs);
-            boolean wifiUp = networkAvailable || hasLocalNetwork(this);
-            if (roamer.shouldSwitchToWifi(nowMs, inbox.clockRoundTripMillis(), activeStallMs, wifiUp, solo)
-                    && roamProbeActive.compareAndSet(false, true)) {
-                final String pin = sessionPin;
-                final String candidate = settings.connectionHost(discovery.host);
-                final double rtt = inbox.clockRoundTripMillis();
-                Thread probe = new Thread(() -> {
-                    try {
-                        boolean reachable = RelaySettings.validHost(candidate)
-                                && RelayConnection.probeAvailable(candidate, pin, 1200);
-                        if (reachable && running && !userStopped && socket == connection
-                                && settings.transportMode() == RelaySettings.TransportMode.AUTO) {
-                            Log.i(TAG, "ROAM BT -> Wi-Fi (rssi=" + roamer.lastRssi() + " dBm, rtt="
-                                    + String.format(Locale.US, "%.0f", rtt) + " ms, stall=" + activeStallMs + " ms)");
-                            roamer.onSwitchingToWifi(SystemClock.elapsedRealtime());
-                            nextTransportOverride = RelaySettings.TransportMode.WIFI;
-                            silentTransportSwitch = true;
-                            try { connection.close(); } catch (IOException ignored) { }
-                        } else {
-                            if (discovery.host == null || discovery.host.isEmpty()) {
-                                main.post(() -> {
-                                    if (liveInstance == this && running && socket == connection && bluetoothSessionActive) {
-                                        discovery.start(pin);
-                                    }
-                                });
-                            }
-                            roamer.onWifiProbeFailed(SystemClock.elapsedRealtime());
-                        }
-                    } finally {
-                        roamProbeActive.set(false);
-                    }
-                }, "relay-roam-wifi");
-                probe.setDaemon(true);
-                probe.start();
-            }
-        } else if (roamer.shouldProbeBluetooth(nowMs, BluetoothRelayTransport.isAvailable(this), solo)
-                && roamProbeActive.compareAndSet(false, true)) {
-            final String pin = sessionPin;
-            Thread probe = new Thread(() -> {
-                try {
-                    Integer rssi = BluetoothRelayTransport.probeSignal(RelayService.this, pin, 1100L);
-                    boolean ready = roamer.recordBluetoothProbe(rssi, SystemClock.elapsedRealtime());
-                    if (ready && running && !userStopped && socket == connection && canPlay()
-                            && settings.transportMode() == RelaySettings.TransportMode.AUTO) {
-                        Log.i(TAG, "ROAM Wi-Fi -> BT (rssi=" + rssi + " dBm)");
-                        nextTransportOverride = RelaySettings.TransportMode.BLUETOOTH;
-                        silentTransportSwitch = true;
-                        try { connection.close(); } catch (IOException ignored) { }
-                    }
-                } finally {
-                    roamProbeActive.set(false);
-                }
-            }, "relay-roam-bt");
-            probe.setDaemon(true);
-            probe.start();
         }
     }
 
@@ -1786,7 +1666,6 @@ public class RelayService extends Service {
     }
 
     private void acknowledgeConnection(int connection, int attempt) {
-        if (lastConnectWasSilentSwitch) return;
         if (liveInstance != this || userStopped || connections != connection
                 || (state.phase != RelayState.Phase.PLAYING && (handoff == null || !handoff.supported() || !handoff.readyForAudio()))
                 || !canPlay()) return;

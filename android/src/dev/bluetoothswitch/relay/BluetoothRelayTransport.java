@@ -96,83 +96,6 @@ final class BluetoothRelayTransport {
         return adapter != null && adapter.isEnabled();
     }
 
-    /**
-     * Brief filtered BLE advertisement probe used by Auto mode while streaming over Wi-Fi
-     * to check whether the paired Mac is back within strong Bluetooth range.
-     */
-    @SuppressLint("MissingPermission")
-    static Integer probeSignal(Context context, String expectedPin, long scanMs) {
-        if (context == null || expectedPin == null || !expectedPin.matches("[a-f0-9]{64}") || !isAvailable(context)) {
-            return null;
-        }
-        BluetoothManager manager = context.getSystemService(BluetoothManager.class);
-        BluetoothAdapter adapter = manager == null ? null : manager.getAdapter();
-        BluetoothLeScanner scanner = adapter == null ? null : adapter.getBluetoothLeScanner();
-        if (scanner == null) return null;
-
-        final String expectedAdvName = "pairit-" + expectedPin.substring(0, 8).toLowerCase(Locale.US);
-        final AtomicInteger bestRssi = new AtomicInteger(Integer.MIN_VALUE);
-        final AtomicReference<BluetoothDevice> bestDevice = new AtomicReference<>();
-        final CountDownLatch exactHit = new CountDownLatch(1);
-
-        ScanCallback callback = new ScanCallback() {
-            @Override
-            public void onScanResult(int callbackType, ScanResult result) {
-                if (result == null || result.getDevice() == null) return;
-                int rssi = result.getRssi();
-                if (!TransportRoamer.validRssi(rssi)) return;
-                ScanRecord record = result.getScanRecord();
-                String name = record != null ? record.getDeviceName() : null;
-                if (name == null) {
-                    try { name = result.getDevice().getName(); } catch (RuntimeException ignored) { }
-                }
-                if (name == null) return;
-                if (!name.trim().toLowerCase(Locale.US).equals(expectedAdvName)) return;
-                if (rssi > bestRssi.get()) {
-                    bestRssi.set(rssi);
-                    bestDevice.set(result.getDevice());
-                }
-                exactHit.countDown();
-            }
-
-            @Override
-            public void onBatchScanResults(List<ScanResult> results) {
-                if (results == null) return;
-                for (ScanResult r : results) onScanResult(ScanSettings.CALLBACK_TYPE_ALL_MATCHES, r);
-            }
-
-            @Override
-            public void onScanFailed(int errorCode) {
-                exactHit.countDown();
-            }
-        };
-
-        ScanFilter filter = new ScanFilter.Builder()
-                .setServiceUuid(new ParcelUuid(SERVICE_UUID))
-                .build();
-        ScanSettings settings = new ScanSettings.Builder()
-                .setScanMode(ScanSettings.SCAN_MODE_BALANCED)
-                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
-                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
-                .build();
-        try {
-            scanner.startScan(Collections.singletonList(filter), settings, callback);
-            exactHit.await(Math.max(400L, Math.min(2000L, scanMs)), TimeUnit.MILLISECONDS);
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        } catch (RuntimeException ignored) {
-        } finally {
-            try { scanner.stopScan(callback); } catch (RuntimeException ignored) { }
-        }
-        BluetoothDevice found = bestDevice.get();
-        int rssi = bestRssi.get();
-        if (found != null && TransportRoamer.validRssi(rssi)) {
-            hintDevice(expectedPin, found);
-            return rssi;
-        }
-        return null;
-    }
-
     @SuppressLint("MissingPermission")
     static Socket open(Context context, String expectedPin, int timeoutMs, Consumer<Socket> opened) throws IOException {
         return open(context, expectedPin, timeoutMs, false, opened);
@@ -351,16 +274,8 @@ final class BluetoothRelayTransport {
         final CountDownLatch disconnectedLatch = new CountDownLatch(1);
         final AtomicInteger resolvedPsm = new AtomicInteger(-1);
         final AtomicReference<IOException> gattFailure = new AtomicReference<>();
-        final AtomicReference<GattAndL2capCloser> closerRef = new AtomicReference<>();
 
         BluetoothGattCallback gattCallback = new BluetoothGattCallback() {
-            @Override
-            public void onReadRemoteRssi(BluetoothGatt g, int rssi, int status) {
-                if (status == BluetoothGatt.GATT_SUCCESS && TransportRoamer.validRssi(rssi)) {
-                    GattAndL2capCloser closer = closerRef.get();
-                    if (closer != null) closer.updateRssi(rssi);
-                }
-            }
             @Override
             public void onConnectionStateChange(BluetoothGatt g, int status, int newState) {
                 if (newState == BluetoothProfile.STATE_CONNECTED && status == BluetoothGatt.GATT_SUCCESS) {
@@ -446,7 +361,6 @@ final class BluetoothRelayTransport {
         if (gatt == null) throw new IOException("Bluetooth GATT unavailable");
 
         GattAndL2capCloser sessionCloser = new GattAndL2capCloser(gatt, disconnectedLatch);
-        closerRef.set(sessionCloser);
         long attemptDeadline = SystemClock.elapsedRealtime() + Math.max(1800, budgetMs);
         try {
             long gattWait = Math.min(2800L, Math.max(1000L, (attemptDeadline - SystemClock.elapsedRealtime()) - 1000L));
@@ -540,12 +454,11 @@ final class BluetoothRelayTransport {
     }
 
     @SuppressLint("MissingPermission")
-    private static final class GattAndL2capCloser implements BluetoothRelayBridge.RadioSession {
+    private static final class GattAndL2capCloser implements Closeable {
         private final BluetoothGatt gatt;
         private final CountDownLatch disconnectedLatch;
         private final AtomicBoolean closed = new AtomicBoolean();
         private volatile BluetoothSocket socket;
-        private volatile int latestRssi = Integer.MIN_VALUE;
 
         GattAndL2capCloser(BluetoothGatt gatt, CountDownLatch disconnectedLatch) {
             this.gatt = gatt;
@@ -554,21 +467,6 @@ final class BluetoothRelayTransport {
 
         void attachSocket(BluetoothSocket l2cap) {
             this.socket = l2cap;
-        }
-
-        void updateRssi(int rssi) {
-            this.latestRssi = rssi;
-        }
-
-        @Override
-        public void requestRssi() {
-            if (closed.get()) return;
-            try { gatt.readRemoteRssi(); } catch (RuntimeException ignored) { }
-        }
-
-        @Override
-        public int latestRssi() {
-            return closed.get() ? Integer.MIN_VALUE : latestRssi;
         }
 
         @Override

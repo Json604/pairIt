@@ -731,7 +731,7 @@ struct ReceiverView: View {
                         Text("Bluetooth").tag("bluetooth")
                         Text("Wi-Fi").tag("wifi")
                     }.pickerStyle(.segmented)
-                    Text(transportMode == "bluetooth" ? "Direct Mac Bluetooth only." : transportMode == "wifi" ? "Local Wi-Fi only." : "Bluetooth first; switches automatically with Wi-Fi as you move.")
+                    Text(transportMode == "bluetooth" ? "Direct Mac Bluetooth only." : transportMode == "wifi" ? "Local Wi-Fi only." : "Bluetooth first, Wi-Fi fallback.")
                         .font(.caption2).foregroundStyle(RelayPalette.secondary)
                 }
                 Divider()

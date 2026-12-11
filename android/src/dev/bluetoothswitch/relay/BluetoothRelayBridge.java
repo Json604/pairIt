@@ -15,30 +15,12 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * encrypted TLS records over a BLE L2CAP Connection-Oriented Channel.
  */
 final class BluetoothRelayBridge extends Socket {
-    interface RadioSession extends Closeable {
-        void requestRssi();
-        int latestRssi();
-    }
-
     private final Closeable radioSession;
     private final AtomicBoolean closed = new AtomicBoolean();
     private volatile Socket peer;
 
     BluetoothRelayBridge(Closeable radioSession) {
         this.radioSession = radioSession;
-    }
-
-    void requestRssi() {
-        if (!closed.get() && radioSession instanceof RadioSession) {
-            ((RadioSession) radioSession).requestRssi();
-        }
-    }
-
-    int latestRssi() {
-        if (!closed.get() && radioSession instanceof RadioSession) {
-            return ((RadioSession) radioSession).latestRssi();
-        }
-        return Integer.MIN_VALUE;
     }
 
     void attach(InputStream radioInput, OutputStream radioOutput) throws IOException {

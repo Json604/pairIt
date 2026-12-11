@@ -176,7 +176,17 @@ public class MainActivity extends Activity {
             });break;
         }
     }
-    private void selectTab(int value){if(value!=tab&&contentScroll!=null)contentScroll.scrollTo(0,0);if(value!=tab)cancelExplicitConnection();tab=value;renderedKey="";if(nearby!=null){nearby.invitationPort=invitations.start();nearby.start(value==1);}render();}
+    private void selectTab(int value){if(value!=tab&&contentScroll!=null)contentScroll.scrollTo(0,0);if(value!=tab)cancelExplicitConnection();tab=value;renderedKey="";if(nearby!=null){nearby.invitationPort=invitations.start();syncNearbyDiscovery();}render();}
+    private boolean radioBusyForDiscovery(){
+        RelayState.Phase p=RelayService.state.phase;
+        return tab==0&&(verifyingConnection||checkingComputer||(RelayService.isLive()&&(p==RelayState.Phase.CONNECTING||p==RelayState.Phase.BUFFERING||p==RelayState.Phase.RECONNECTING||p==RelayState.Phase.PLAYING)));
+    }
+    private void syncNearbyDiscovery(){
+        if(!visible||nearby==null)return;
+        if(radioBusyForDiscovery())nearby.stop();
+        else if(tab==2)nearby.ensureStarted(false,RelaySettings.TransportMode.WIFI);
+        else nearby.ensureStarted(tab==1,settings.configuredTransportMode());
+    }
     private void moveIndicator(boolean animate){
         if(navFrame==null||navFrame.getWidth()==0)return;
         int width=Math.max(0,(navFrame.getWidth()-dp(12))/3);android.view.ViewGroup.LayoutParams lp=navIndicator.getLayoutParams();if(lp.width!=width||lp.height!=navFrame.getHeight()-dp(12)){lp.width=width;lp.height=navFrame.getHeight()-dp(12);navIndicator.setLayoutParams(lp);}
@@ -442,11 +452,7 @@ public class MainActivity extends Activity {
         title.setText(preferences?"Settings":together?"Listen together":verifyingConnection?"Connecting…":failed?state.title:connected?settings.computerName():"Nearby computers");
         subtitle.setText(preferences?"Connection and audio.":together?(settings.groupGuest()?"Guest · "+settings.computerName():togetherHostProblem().isEmpty()?"Hosting from "+settings.computerName():"Connect a computer to host, or wait for an invitation."):failed?state.detail:connected?state.phase==RelayState.Phase.ERROR||state.phase==RelayState.Phase.HEADPHONES?state.detail:state.phase==RelayState.Phase.PLAYING?"Connected":state.phase==RelayState.Phase.CONNECTING||state.phase==RelayState.Phase.RECONNECTING?"Connecting…":"Paired":"Tap a computer to connect.");
         field.reduced=settings.reducedMotion();field.active=!preferences&&(together||!connected);field.listening=false;field.playing=state.phase==RelayState.Phase.PLAYING;field.invalidate();
-        if(visible&&nearby!=null){
-            boolean busyRadio=tab==0&&(verifyingConnection||checkingComputer||(RelayService.isLive()&&(state.phase==RelayState.Phase.CONNECTING||state.phase==RelayState.Phase.BUFFERING||state.phase==RelayState.Phase.RECONNECTING||state.phase==RelayState.Phase.PLAYING)));
-            if(busyRadio)nearby.stop();
-            else if(tab!=2)nearby.ensureStarted(tab==1,settings.configuredTransportMode());
-        }
+        syncNearbyDiscovery();
         card.setVisibility(preferences?View.GONE:View.VISIBLE);subtitle.setVisibility(preferences||connected&&!together?View.GONE:View.VISIBLE);devicesArea.setGravity(Gravity.CENTER);
         if(preferences)settingsPage();else showDevices(together,connected);
         cardTitle.setText(preferences?"Preferences":together?(settings.groupGuest()?"Joined a group":togetherHostProblem().isEmpty()?"Invite a listener":"Connect or join"):connected?"Audio output":settings.paired()?"Saved computer":"QR pairing");
@@ -583,7 +589,7 @@ public class MainActivity extends Activity {
     private void transportDialog() {
         RelaySettings.TransportMode[] modes = RelaySettings.TransportMode.values();
         String[] items = new String[]{
-            "Auto · Bluetooth first, auto-switches with Wi-Fi (Recommended)",
+            "Auto · Bluetooth first, Wi-Fi fallback (Recommended)",
             "Bluetooth only · Direct Mac BLE + Opus audio",
             "Wi-Fi only · Local network"
         };
@@ -1076,7 +1082,7 @@ public class MainActivity extends Activity {
     @Override public void onResume() {
         super.onResume(); activityVisible = true; if (updates != null) updates.checkOnResume(); visible = true; RelayService.restoreControlsNotification(this);
         BleWakeScanner.sync(this);
-        if(bannerAds!=null)bannerAds.resume();confirmedPin="";trustedNearby=false; if(nearby!=null){nearby.invitationPort=invitations.start();nearby.start(tab==1);} renderedKey="";
+        if(bannerAds!=null)bannerAds.resume();confirmedPin="";trustedNearby=false; if(nearby!=null){nearby.invitationPort=invitations.start();syncNearbyDiscovery();} renderedKey="";
         handler.removeCallbacks(refresh);handler.post(refresh);
         if(appOpeningOpportunity&&!scanningCode&&!AppOpenAds.isPresenting()){
             appOpeningOpportunity=false;boolean cold=coldOpening;coldOpening=false;

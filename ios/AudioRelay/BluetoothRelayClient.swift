@@ -26,34 +26,12 @@ final class BluetoothRelayClient: NSObject, CBCentralManagerDelegate, CBPeripher
     private var completion: ((UInt16?) -> Void)?
     private var timeoutTimer: DispatchSourceTimer?
     private let streamRunLoop = BluetoothClientRunLoop.shared
-    var onRSSI: ((Int) -> Void)?
 
     init(expectedPin: String) {
         let lower = expectedPin.lowercased()
         self.expectedPinPrefix = Self.hexBytes(String(lower.prefix(32)))
         self.expectedAdvName = "pairit-" + String(lower.prefix(8))
         super.init()
-    }
-
-    func readRSSI() {
-        cbQueue.async { [weak self] in
-            guard let self, !self.closed, let peripheral = self.connectedPeripheral, peripheral.state == .connected else { return }
-            peripheral.readRSSI()
-        }
-    }
-
-    func peripheral(_ peripheral: CBPeripheral, didReadRSSI RSSI: NSNumber, error: Error?) {
-        guard !closed, error == nil else { return }
-        let value = RSSI.intValue
-        if value < 0 && value > -115 {
-            onRSSI?(value)
-        }
-    }
-
-    /// Brief one-shot BLE advertisement RSSI probe for Auto mode Wi-Fi -> Bluetooth roaming.
-    static func probeSignal(expectedPin: String, timeoutSeconds: Double = 1.2, completion: @escaping (Int?) -> Void) {
-        let probe = BluetoothSignalProbe(expectedPin: expectedPin)
-        probe.start(timeoutSeconds: timeoutSeconds, completion: completion)
     }
 
     func openLoopbackPort(timeoutSeconds: Double = 3.5, completion: @escaping (UInt16?) -> Void) {
@@ -321,72 +299,6 @@ final class BluetoothRelayClient: NSObject, CBCentralManagerDelegate, CBPeripher
             idx = next
         }
         return data
-    }
-}
-
-private final class BluetoothSignalProbe: NSObject, CBCentralManagerDelegate {
-    private let queue = DispatchQueue(label: "pairit.ios.bluetooth.probe", qos: .utility)
-    private let expectedAdvName: String
-    private var central: CBCentralManager?
-    private var timer: DispatchSourceTimer?
-    private var completion: ((Int?) -> Void)?
-    private var bestRssi: Int?
-    private var retainedSelf: BluetoothSignalProbe?
-
-    init(expectedPin: String) {
-        self.expectedAdvName = "pairit-" + String(expectedPin.lowercased().prefix(8))
-        super.init()
-    }
-
-    func start(timeoutSeconds: Double, completion: @escaping (Int?) -> Void) {
-        queue.async { [self] in
-            self.retainedSelf = self
-            self.completion = completion
-            let t = DispatchSource.makeTimerSource(queue: queue)
-            t.schedule(deadline: .now() + max(0.4, min(2.0, timeoutSeconds)))
-            t.setEventHandler { [weak self] in self?.finish() }
-            self.timer = t
-            t.resume()
-            self.central = CBCentralManager(delegate: self, queue: queue, options: [CBCentralManagerOptionShowPowerAlertKey: false])
-        }
-    }
-
-    func centralManagerDidUpdateState(_ central: CBCentralManager) {
-        guard central === self.central else { return }
-        switch central.state {
-        case .poweredOn:
-            central.scanForPeripherals(withServices: [BluetoothRelayClient.serviceUUID], options: [CBCentralManagerScanOptionAllowDuplicatesKey: false])
-        case .poweredOff, .unauthorized, .unsupported:
-            finish()
-        default:
-            break
-        }
-    }
-
-    func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
-        guard central === self.central else { return }
-        let value = RSSI.intValue
-        guard value < 0 && value > -115 else { return }
-        guard let advName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              advName == expectedAdvName else { return }
-        if bestRssi == nil || value > bestRssi! {
-            bestRssi = value
-        }
-        finish()
-    }
-
-    private func finish() {
-        guard let cb = completion else { return }
-        completion = nil
-        timer?.setEventHandler {}
-        timer?.cancel()
-        timer = nil
-        central?.stopScan()
-        central?.delegate = nil
-        central = nil
-        let result = bestRssi
-        retainedSelf = nil
-        cb(result)
     }
 }
 

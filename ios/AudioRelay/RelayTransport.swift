@@ -22,121 +22,6 @@ struct RelayPacket {
     }
 }
 
-/// Hysteresis-guarded Bluetooth <-> Wi-Fi roaming policy for Auto mode (iOS twin of TransportRoamer.java).
-final class TransportRoamer {
-    static let btWeakRssi = -84
-    static let btSevereRssi = -88
-    static let btEdgeRssi = -80
-    static let btReturnStrongRssi = -72
-
-    static let btSettleSec: Double = 4.0
-    static let wifiDwellSec: Double = 20.0
-    static let wifiDwellAfterBtFailSec: Double = 30.0
-    static let wifiProbeBackoffSec: Double = 10.0
-    static let btReturnScanIntervalSec: Double = 12.0
-    static let btReturnConfirmIntervalSec: Double = 3.0
-    static let recoveryWindowSec: Double = 10.0
-
-    private var onBluetooth = false
-    private var sessionStartedAt: Double = 0
-    private var wifiDwellUntil: Double = 0
-    private var wifiProbeBackoffUntil: Double = 0
-    private var lastBtProbeAt: Double = 0
-    private(set) var lastRssi: Int?
-    private var weakStreak = 0
-    private var severeStreak = 0
-    private var strongReturnHits = 0
-    private var recentRecoveries = 0
-    private var firstRecoveryAt: Double = 0
-    private var degradedOnDrop = false
-
-    static func validRssi(_ rssi: Int) -> Bool { rssi < 0 && rssi > -115 }
-
-    func onSessionStarted(bluetooth: Bool, now: Double) {
-        onBluetooth = bluetooth
-        sessionStartedAt = now
-        weakStreak = 0; severeStreak = 0; strongReturnHits = 0
-        recentRecoveries = 0; firstRecoveryAt = 0
-        lastRssi = nil; degradedOnDrop = false; wifiProbeBackoffUntil = 0
-        if !bluetooth {
-            wifiDwellUntil = max(wifiDwellUntil, now + Self.wifiDwellSec)
-            lastBtProbeAt = now
-        }
-    }
-
-    func recordRecovery(now: Double) {
-        if firstRecoveryAt == 0 || now - firstRecoveryAt > Self.recoveryWindowSec {
-            firstRecoveryAt = now; recentRecoveries = 1
-        } else {
-            recentRecoveries += 1
-        }
-    }
-
-    func observeBluetoothRssi(_ rssi: Int, now: Double) {
-        guard onBluetooth, Self.validRssi(rssi) else { return }
-        lastRssi = rssi
-        guard now - sessionStartedAt >= Self.btSettleSec else { return }
-        if rssi <= Self.btSevereRssi {
-            severeStreak += 1; weakStreak += 1
-        } else if rssi <= Self.btWeakRssi {
-            severeStreak = 0; weakStreak += 1
-        } else {
-            severeStreak = 0; weakStreak = 0
-        }
-    }
-
-    func shouldSwitchToWifi(now: Double, rttMs: Double, activeStallMs: Double, wifiAvailable: Bool, solo: Bool) -> Bool {
-        guard onBluetooth, solo, wifiAvailable else { return false }
-        guard now - sessionStartedAt >= Self.btSettleSec, now >= wifiProbeBackoffUntil else { return false }
-        let recoveries = activeRecoveries(now: now)
-        let rssiWeak = weakStreak >= 3 || severeStreak >= 2
-        let edgeDegraded = (lastRssi ?? 0) <= Self.btEdgeRssi && lastRssi != nil
-            && (rttMs >= 200 || recoveries >= 1 || activeStallMs >= 900)
-        let streamDegraded = recoveries >= 2 || activeStallMs >= 1600
-        if rssiWeak || edgeDegraded || streamDegraded {
-            degradedOnDrop = true
-            return true
-        }
-        return false
-    }
-
-    func preferWifiAfterBluetoothDrop(now: Double) -> Bool {
-        guard onBluetooth else { return false }
-        return degradedOnDrop || ((lastRssi ?? 0) <= Self.btEdgeRssi && lastRssi != nil) || weakStreak >= 1 || activeRecoveries(now: now) >= 1
-    }
-
-    func onWifiProbeFailed(now: Double) { wifiProbeBackoffUntil = now + Self.wifiProbeBackoffSec }
-    func onSwitchingToWifi(now: Double) { wifiDwellUntil = now + Self.wifiDwellSec; strongReturnHits = 0; lastBtProbeAt = now }
-
-    func shouldProbeBluetooth(now: Double, solo: Bool) -> Bool {
-        guard !onBluetooth, solo, now >= wifiDwellUntil else { return false }
-        let interval = strongReturnHits > 0 ? Self.btReturnConfirmIntervalSec : Self.btReturnScanIntervalSec
-        return now - lastBtProbeAt >= interval
-    }
-
-    func recordBluetoothProbe(rssi: Int?, now: Double) -> Bool {
-        lastBtProbeAt = now
-        if let rssi, Self.validRssi(rssi), rssi >= Self.btReturnStrongRssi {
-            strongReturnHits += 1
-            if strongReturnHits >= 2 { strongReturnHits = 0; return true }
-            return false
-        }
-        strongReturnHits = 0
-        return false
-    }
-
-    func onBluetoothReturnFailed(now: Double) {
-        strongReturnHits = 0
-        wifiDwellUntil = now + Self.wifiDwellAfterBtFailSec
-        lastBtProbeAt = now
-    }
-
-    private func activeRecoveries(now: Double) -> Int {
-        guard firstRecoveryAt > 0, now - firstRecoveryAt <= Self.recoveryWindowSec else { return 0 }
-        return recentRecoveries
-    }
-}
-
 /// All mutable transport and playback scheduling state runs on the supplied queue.
 /// The TLS peer is the paired computer; there is no Internet audio service.
 final class RelayTransport {
@@ -151,13 +36,6 @@ final class RelayTransport {
     private var opusDecoder: OpusDecoder48k?
     private var bluetoothClient: BluetoothRelayClient?
     private(set) var usingBluetooth = false
-    private let roamer = TransportRoamer()
-    private var nextModeOverride: String?
-    private var silentTransportSwitch = false
-    private var roamProbeActive = false
-    private var lastAudioPacketAt: Int64 = 0
-    private var computerPlayerPaused = false
-    private var presentationListeners = 1
     var onTransportChanged: ((Bool) -> Void)?
     private var timer: DispatchSourceTimer?
     private var healthTimer: DispatchSourceTimer?
@@ -408,9 +286,7 @@ final class RelayTransport {
         capabilitiesKnown = false; controlStatus = 0; intentToken = 1; sentToken = 0; offeredToken = 0; consumedDesktopRequest = 0; desktopStatus = 0
         sentPhoneVolume = nil
         outputRequestPing = nil // Retry an unacknowledged user choice on the new socket.
-        let mode = nextModeOverride ?? (UserDefaults.standard.string(forKey: "transportMode") ?? "auto")
-        let forcedOverride = nextModeOverride
-        nextModeOverride = nil
+        let mode = UserDefaults.standard.string(forKey: "transportMode") ?? "auto"
         #if os(iOS) && !targetEnvironment(simulator)
         let platform = mac.platform ?? ""
         let macPlatform = platform.isEmpty || platform == "macos" || platform == "mac"
@@ -418,12 +294,6 @@ final class RelayTransport {
             let bt = BluetoothRelayClient(expectedPin: mac.pin)
             bluetoothClient = bt
             let ticket = retryTicket
-            bt.onRSSI = { [weak self] rssi in
-                self?.queue.async { [weak self] in
-                    guard let self, self.usingBluetooth else { return }
-                    self.roamer.observeBluetoothRssi(rssi, now: ProcessInfo.processInfo.systemUptime)
-                }
-            }
             bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 8.0 : 6.0) { [weak self] localPort in
                 guard let self else { return }
                 self.queue.async {
@@ -433,13 +303,7 @@ final class RelayTransport {
                         self.openTlsConnection(to: .hostPort(host: "127.0.0.1", port: nwPort))
                     } else {
                         self.bluetoothClient = nil
-                        if forcedOverride == "bluetooth" && (UserDefaults.standard.string(forKey: "transportMode") ?? "auto") == "auto" {
-                            // Wi-Fi -> BT return failed; bounce straight back to Wi-Fi silently.
-                            self.roamer.onBluetoothReturnFailed(now: ProcessInfo.processInfo.systemUptime)
-                            self.nextModeOverride = "wifi"
-                            self.silentTransportSwitch = true
-                            self.connect()
-                        } else if mode == "bluetooth" {
+                        if mode == "bluetooth" {
                             self.reconnect()
                         } else {
                             let fallback = self.discovered ?? PairingConfirmation.cachedEndpoint(forPin: self.mac.pin) ?? .hostPort(host: .init(self.mac.host), port: self.port)
@@ -465,12 +329,7 @@ final class RelayTransport {
             guard let self, let current, self.connection === current, self.running else { return }
             switch state {
             case .ready:
-                let wasSilent = self.silentTransportSwitch
-                self.silentTransportSwitch = false
                 self.retry = 0; self.connections += 1; self.lastReceived = RelayClock.nanoseconds
-                if wasSilent { self.acknowledgedConnection = self.connections }
-                self.lastAudioPacketAt = 0; self.computerPlayerPaused = false; self.presentationListeners = 1
-                self.roamer.onSessionStarted(bluetooth: self.usingBluetooth, now: ProcessInfo.processInfo.systemUptime)
                 self.onTransportChanged?(self.usingBluetooth)
                 // Pause active Bonjour multicast browsing once connected so AWDL scans do not stall audio.
                 self.browser?.cancel(); self.browser = nil
@@ -497,26 +356,11 @@ final class RelayTransport {
         if !["RESUME", "PHONE", "PAUSE"].contains(intent) || UserDefaults.standard.object(forKey: "trustedAutoReconnect") as? Bool == false {
             suspend(); onUnavailable?(); return
         }
-        let nowUptime = ProcessInfo.processInfo.systemUptime
-        let mode = UserDefaults.standard.string(forKey: "transportMode") ?? "auto"
-        let wasBluetooth = usingBluetooth
-        if !silentTransportSwitch && wasBluetooth && mode == "auto" && hostOverride == nil
-            && roamer.preferWifiAfterBluetoothDrop(now: nowUptime) {
-            roamer.onSwitchingToWifi(now: nowUptime)
-            nextModeOverride = "wifi"
-            silentTransportSwitch = true
-        }
-        let silent = silentTransportSwitch
         bluetoothClient?.close(); bluetoothClient = nil; usingBluetooth = false
         let old = connection; connection = nil; old?.cancel(); timer?.cancel(); timer = nil
-        bytes = Data()
-        if !silent {
-            onReset?(); onState?("Reconnecting to your computer")
-            retry += 1
-        }
-        retryTicket += 1; let ticket = retryTicket
-        let delay = silent ? 0.05 : min(4, 0.5 * Double(retry))
-        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+        bytes = Data(); onReset?(); onState?("Reconnecting to your computer")
+        retry += 1; retryTicket += 1; let ticket = retryTicket
+        queue.asyncAfter(deadline: .now() + min(4, 0.5 * Double(retry))) { [weak self] in
             guard let self, self.running, self.retryTicket == ticket else { return }; self.connect()
         }
     }
@@ -533,68 +377,8 @@ final class RelayTransport {
                 self.send("PING \(now)\n")
                 if self.pingCount % 4 == 0 { self.send("STATS iPhone " + self.diagnostics().replacingOccurrences(of: "\n", with: " ") + "\n") }
             }
-            if self.pingCount % 8 == 0 {
-                self.evaluateAutoRoam()
-            }
         }
         self.timer = timer; timer.resume()
-    }
-    private func evaluateAutoRoam() {
-        #if os(iOS) && !targetEnvironment(simulator)
-        guard running, connection?.state == .ready, intent == "RESUME", controlStatus & 192 != 192, hostOverride == nil else { return }
-        let mode = UserDefaults.standard.string(forKey: "transportMode") ?? "auto"
-        let platform = (mac.platform ?? "").lowercased()
-        let macPlatform = platform.isEmpty || platform == "macos" || platform == "mac"
-        guard mode == "auto", macPlatform, !roamProbeActive else { return }
-        let solo = presentationListeners < 2
-        let nowUptime = ProcessInfo.processInfo.systemUptime
-        if usingBluetooth {
-            bluetoothClient?.readRSSI()
-            let rttMs = bestRTT == .max ? 0 : Double(bestRTT) / 1_000_000.0
-            let stallMs: Double = (!computerPlayerPaused && lastAudioPacketAt > 0)
-                ? max(0, Double(RelayClock.nanoseconds - lastAudioPacketAt) / 1_000_000.0) : 0
-            if roamer.shouldSwitchToWifi(now: nowUptime, rttMs: rttMs, activeStallMs: stallMs, wifiAvailable: true, solo: solo) {
-                roamProbeActive = true
-                let currentConn = connection
-                let targetMac = mac
-                Task.detached { [weak self] in
-                    let reachable = await PairingConfirmation.probeWifiAvailable(targetMac, hostOverride: nil, timeoutSeconds: 1.4)
-                    self?.queue.async { [weak self] in
-                        guard let self else { return }
-                        self.roamProbeActive = false
-                        let t = ProcessInfo.processInfo.systemUptime
-                        guard self.running, self.connection === currentConn, self.usingBluetooth,
-                              (UserDefaults.standard.string(forKey: "transportMode") ?? "auto") == "auto" else { return }
-                        if reachable {
-                            self.roamer.onSwitchingToWifi(now: t)
-                            self.nextModeOverride = "wifi"
-                            self.silentTransportSwitch = true
-                            self.reconnect()
-                        } else {
-                            self.roamer.onWifiProbeFailed(now: t)
-                        }
-                    }
-                }
-            }
-        } else if roamer.shouldProbeBluetooth(now: nowUptime, solo: solo) {
-            roamProbeActive = true
-            let currentConn = connection
-            BluetoothRelayClient.probeSignal(expectedPin: mac.pin, timeoutSeconds: 1.2) { [weak self] rssi in
-                self?.queue.async { [weak self] in
-                    guard let self else { return }
-                    self.roamProbeActive = false
-                    let t = ProcessInfo.processInfo.systemUptime
-                    let ready = self.roamer.recordBluetoothProbe(rssi: rssi, now: t)
-                    if ready, self.running, self.connection === currentConn, !self.usingBluetooth,
-                       (UserDefaults.standard.string(forKey: "transportMode") ?? "auto") == "auto" {
-                        self.nextModeOverride = "bluetooth"
-                        self.silentTransportSwitch = true
-                        self.reconnect()
-                    }
-                }
-            }
-        }
-        #endif
     }
     private func send(_ text: String) {
         guard let current = connection else { return }
@@ -622,7 +406,6 @@ final class RelayTransport {
                 let target: UInt32 = integer(at: 4)
                 let listeners: UInt32 = integer(at: 8), capable: UInt32 = integer(at: 12)
                 guard target <= 2000, listeners <= 4, capable <= listeners else { return false }
-                presentationListeners = Int(listeners)
                 bytes.consumePrefix(24); onPresentationTarget?(Int(target), Int(listeners), Int(capable)); continue
             }
             if magic == 0x31455342 {
@@ -651,7 +434,6 @@ final class RelayTransport {
                 // Sent only after STATS PLAYER1: bit 0 means the computer is producing sound.
                 let state: UInt32 = integer(at: 4)
                 guard state <= 1 else { return false }
-                computerPlayerPaused = (state == 0)
                 bytes.consumePrefix(24); onPlayerState?(state == 1); continue
             }
             if magic == 0x35435342 {
@@ -696,7 +478,7 @@ final class RelayTransport {
                     let decodedFrames = UInt32(pcm.count / 4)
                     if clockSamples >= 3, intent == "RESUME", capabilitiesKnown, requestedComputerOutput != true, controlStatus & 192 != 192,
                        controlStatus & 1 == 0 || (controlStatus >> 8 == intentToken && controlStatus & 4 == 0) {
-                        lastTrafficAt = RelayClock.nanoseconds; lastAudioPacketAt = lastTrafficAt
+                        lastTrafficAt = RelayClock.nanoseconds
                         onPacket?(RelayPacket(sequence: sequence, rate: rate, frames: decodedFrames, capturedAt: Int64(captured), pcm: pcm), clockOffset)
                     }
                 }
@@ -712,7 +494,7 @@ final class RelayTransport {
             let pcm = Data(bytes.dropFirst(24).prefix(Int(frames) * 4)); bytes.consumePrefix(length)
             if clockSamples >= 3, intent == "RESUME", capabilitiesKnown, requestedComputerOutput != true, controlStatus & 192 != 192,
                controlStatus & 1 == 0 || (controlStatus >> 8 == intentToken && controlStatus & 4 == 0) {
-                lastTrafficAt = RelayClock.nanoseconds; lastAudioPacketAt = lastTrafficAt
+                lastTrafficAt = RelayClock.nanoseconds
                 onPacket?(RelayPacket(sequence: sequence, rate: rate, frames: frames, capturedAt: Int64(captured), pcm: pcm), clockOffset)
             }
         }

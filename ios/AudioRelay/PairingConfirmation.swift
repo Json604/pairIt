@@ -190,7 +190,7 @@ final class PairingConfirmation {
             let macPlatform = platform.isEmpty || platform == "macos" || platform == "mac"
             let timer = DispatchSource.makeTimerSource(queue: queue)
             #if os(iOS) && !targetEnvironment(simulator)
-            let timeoutSec: Double = (!hostOverrideExplicit && (mode == "auto" || mode == "bluetooth") && macPlatform) ? 8 : 4
+            let timeoutSec: Double = ((mode == "bluetooth" || !hostOverrideExplicit) && (mode == "auto" || mode == "bluetooth") && macPlatform) ? 8 : 4
             #else
             let timeoutSec: Double = 4
             #endif
@@ -200,7 +200,7 @@ final class PairingConfirmation {
             timer.setEventHandler { [self] in finish(false) }
             self.timer = timer; timer.resume()
             #if os(iOS) && !targetEnvironment(simulator)
-            if !hostOverrideExplicit && (mode == "auto" || mode == "bluetooth") && macPlatform {
+            if (mode == "bluetooth" || !hostOverrideExplicit) && (mode == "auto" || mode == "bluetooth") && macPlatform {
                 let bt = BluetoothRelayClient(expectedPin: computer.pin)
                 bluetoothClient = bt
                 bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 6.0 : 4.0) { [weak self] localPort in
