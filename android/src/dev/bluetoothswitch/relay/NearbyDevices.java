@@ -30,21 +30,21 @@ final class NearbyDevices {
         boolean viaWifi;
         boolean viaBluetooth;
         String connectedNames = "";
+        private Device(String name, String platform, String pin, String host) {
+            this.name = name;
+            this.platform = platform;
+            this.pin = pin;
+            this.host = host;
+        }
         Device(PairingCode code) {
-            name = code.name;
-            platform = code.platform;
-            pin = code.pin;
-            host = code.host;
+            this(code.name, code.platform, code.pin, code.host);
         }
         Device(DiscoveryRecord record, String host) {
-            name = record.name;
-            platform = record.platform;
-            pin = record.pin;
-            this.host = host;
+            this(record.name, record.platform, record.pin, host);
             viaWifi = true;
         }
         Device copyWithTransports(boolean wifi, boolean bluetooth) {
-            Device copy = new Device(PairingCode.stored(host, pin, "", name, platform));
+            Device copy = new Device(name, platform, pin, host);
             copy.invitationPort = invitationPort;
             copy.occupancySupported = occupancySupported;
             copy.viaWifi = wifi;

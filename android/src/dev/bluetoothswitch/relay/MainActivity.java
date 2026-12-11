@@ -205,7 +205,8 @@ public class MainActivity extends Activity {
             if(settings.paired()&&device.pin.equals(settings.pin()))connectVerifiedCode(PairingCode.saved(settings,settings.connectionHost(device.host)),false);
             else if(settings.savedComputer(device.pin)!=null){
                 PairingCode saved=settings.savedComputer(device.pin);
-                connectVerifiedCode(PairingCode.stored(device.host,saved.pin,saved.token,saved.name,saved.platform),true);
+                String targetHost = RelaySettings.validHost(device.host) ? device.host : saved.host;
+                connectVerifiedCode(PairingCode.stored(targetHost,saved.pin,saved.token,saved.name,saved.platform),true);
             } else requestNearbyPairing(device);
         });
     }
