@@ -13,8 +13,8 @@
     }
   ],
   "redirects": [
-    { "source": "/downloads/Pairit-Android-preview.apk", "destination": "https://github.com/Json604/pairIt-download/releases/download/v1.1.2-android.45/PairIt-Android-Preview-1.1.2-45.apk", "permanent": false },
-    { "source": "/downloads/pairit-android-preview.apk", "destination": "https://github.com/Json604/pairIt-download/releases/download/v1.1.2-android.45/PairIt-Android-Preview-1.1.2-45.apk", "permanent": false },
+    { "source": "/downloads/Pairit-Android-preview.apk", "destination": "https://github.com/Json604/pairIt-download/releases/download/v1.1.3-android.46/PairIt-Android-Preview-1.1.3-46.apk", "permanent": false },
+    { "source": "/downloads/pairit-android-preview.apk", "destination": "https://github.com/Json604/pairIt-download/releases/download/v1.1.3-android.46/PairIt-Android-Preview-1.1.3-46.apk", "permanent": false },
     { "source": "/downloads/Pairit-Mac-preview.zip", "destination": "https://github.com/Json604/pairIt-download/releases/download/v1.1.0-preview.33/PairIt-Mac-1.1.0-build-33.zip", "permanent": false },
     { "source": "/downloads/pairit-mac-preview.zip", "destination": "https://github.com/Json604/pairIt-download/releases/download/v1.1.0-preview.33/PairIt-Mac-1.1.0-build-33.zip", "permanent": false },
     { "source": "/downloads/pairit-mac-1.1.0.zip", "destination": "https://github.com/Json604/pairIt-download/releases/download/v1.1.0-preview.33/PairIt-Mac-1.1.0-build-33.zip", "permanent": false },
