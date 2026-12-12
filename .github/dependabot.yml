@@ -8,6 +8,11 @@ updates:
     directory: /android
     schedule:
       interval: weekly
+    ignore:
+      - dependency-name: "com.android.application"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "gradle-wrapper"
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: nuget
     directory: /windows
     schedule:

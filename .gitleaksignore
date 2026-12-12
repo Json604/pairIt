@@ -1,0 +1,4 @@
+# Deterministic synthetic test vector ("fedcba9876543210..." repeated) in
+# android/tests/OpusWireAndBridgeCheck.java verifying BLE wake UUID parity
+# with mac/BluetoothServer.swift. Not a real credential.
+3f48fc987b4fdb217919fa078a9f3871113d1f10:android/tests/OpusWireAndBridgeCheck.java:generic-api-key:96
