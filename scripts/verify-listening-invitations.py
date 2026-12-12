@@ -20,7 +20,7 @@ if sys.platform != 'darwin':
     raise SystemExit(0)
 run('swiftc', 'ios/AudioRelay/InvitationCrypto.swift', 'ios/tests/InvitationCryptoCheck.swift', '-o', out/'swift-crypto')
 run(out/'swift-crypto')
-run('swiftc', *[f'ios/AudioRelay/{name}.swift' for name in ['InvitationCrypto','ListeningInvitations','NearbyDevices','PairingStore']], 'ios/tests/InvitationInteropCheck.swift', '-o', out/'swift-interop')
+run('swiftc', '-framework', 'AudioToolbox', '-framework', 'CoreBluetooth', '-framework', 'Network', 'apple/OpusCodec.swift', *[f'ios/AudioRelay/{name}.swift' for name in ['BluetoothRelayClient','InvitationCrypto','ListeningInvitations','NearbyDevices','PairingStore']], 'ios/tests/InvitationInteropCheck.swift', '-o', out/'swift-interop')
 java += ['dev.bluetoothswitch.relay.InvitationInteropCheck']
 swift = [str(out/'swift-interop')]
 for sender,receiver in [(java,swift),(swift,java)]:
