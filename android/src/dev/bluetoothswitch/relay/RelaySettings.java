@@ -6,27 +6,6 @@ import java.util.Locale;
 import java.util.UUID;
 
 final class RelaySettings {
-    enum TransportMode {
-        AUTO("Auto (Bluetooth, then Wi-Fi)"),
-        BLUETOOTH("Bluetooth only"),
-        WIFI("Wi-Fi only");
-
-        final String label;
-        TransportMode(String label) { this.label = label; }
-
-        boolean allowsBluetooth() { return this == AUTO || this == BLUETOOTH; }
-        boolean allowsWifi() { return this == AUTO || this == WIFI; }
-
-        static TransportMode from(String raw) {
-            if (raw != null) {
-                for (TransportMode mode : values()) {
-                    if (mode.name().equalsIgnoreCase(raw.trim())) return mode;
-                }
-            }
-            return AUTO;
-        }
-    }
-
     private final SharedPreferences prefs;
     private final PairingArchive archive;
     RelaySettings(Context context) {
@@ -46,10 +25,8 @@ final class RelaySettings {
         return TransportMode.from(prefs.getString("transport_mode", TransportMode.AUTO.name()));
     }
     TransportMode transportMode() {
-        // Bluetooth L2CAP gateway is a macOS companion feature; Windows/Linux default to Wi-Fi unless overridden.
-        String p = platform().toLowerCase(Locale.US);
-        if ("windows".equals(p) || "linux".equals(p)) return TransportMode.WIFI;
-        return configuredTransportMode();
+        // Bluetooth L2CAP gateway is a macOS companion feature; Windows/Linux resolve to Wi-Fi.
+        return configuredTransportMode().effectiveForPlatform(platform());
     }
     void transportMode(TransportMode mode) {
         prefs.edit().putString("transport_mode", (mode == null ? TransportMode.AUTO : mode).name()).apply();

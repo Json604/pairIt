@@ -20,7 +20,7 @@ final class PairingConfirmation {
 
     String failureMessage() { return failureMessage; }
 
-    PairingConfirmation(Context context, PairingCode code, RelaySettings.TransportMode mode, Consumer<Boolean> completion) {
+    PairingConfirmation(Context context, PairingCode code, TransportMode mode, Consumer<Boolean> completion) {
         this.completion = completion;
         Context appContext = context == null ? null : context.getApplicationContext();
         main.postDelayed(timeout, 12000);
@@ -43,7 +43,7 @@ final class PairingConfirmation {
     }
 
     PairingConfirmation(PairingCode code, Consumer<Boolean> completion) {
-        this(null, code, RelaySettings.TransportMode.WIFI, completion);
+        this(null, code, TransportMode.WIFI, completion);
     }
 
     private void finish(boolean confirmed) {

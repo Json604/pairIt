@@ -26,58 +26,90 @@ final class ComputerOccupancy {
             timer.schedule(deadline: .now() + (mode == "bluetooth" ? 7 : 6))
             timer.setEventHandler { [self] in finish(Status(count: -1)) }; self.timer = timer; timer.resume()
             #if os(iOS) && !targetEnvironment(simulator)
-            if (mode == "auto" || mode == "bluetooth") && macPlatform {
-                let bt = BluetoothRelayClient(expectedPin: pin)
-                bluetoothClient = bt
-                bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 5.0 : 3.5) { [weak self] localPort in
-                    guard let self else { return }
-                    self.queue.async {
-                        guard self.completion != nil else { bt.close(); return }
-                        if let localPort, let nwPort = NWEndpoint.Port(rawValue: localPort) {
-                            self.openTls(endpoint: .hostPort(host: "127.0.0.1", port: nwPort), pin: pin, fallbackHost: mode == "auto" ? host : nil)
-                        } else {
-                            self.bluetoothClient = nil
-                            if mode == "auto", let host, PairedMac.validHost(host) {
-                                self.openTls(endpoint: .hostPort(host: .init(host), port: 5002), pin: pin, fallbackHost: nil)
-                            } else {
-                                self.finish(Status(count: -1))
-                            }
-                        }
-                    }
+            if mode == "auto_wifi" && macPlatform {
+                if let host, PairedMac.validHost(host) {
+                    openTls(endpoint: .hostPort(host: .init(host), port: 5002), pin: pin, fallbackHost: nil, fallbackBle: true)
+                    return
                 }
+                openBleOccupancy(pin: pin, fallbackHost: nil, timeoutSeconds: 4.0)
+                return
+            }
+            if (mode == "auto" || mode == "bluetooth") && macPlatform {
+                openBleOccupancy(pin: pin, fallbackHost: mode == "auto" ? host : nil, timeoutSeconds: mode == "bluetooth" ? 5.0 : 3.5)
                 return
             }
             #endif
             guard let host, PairedMac.validHost(host) else { finish(Status(count: -1)); return }
-            openTls(endpoint: .hostPort(host: .init(host), port: 5002), pin: pin, fallbackHost: nil)
+            openTls(endpoint: .hostPort(host: .init(host), port: 5002), pin: pin, fallbackHost: nil, fallbackBle: false)
         }
     }
-    private func openTls(endpoint: NWEndpoint, pin: String, fallbackHost: String?) {
-        let current = NWConnection(to: endpoint, using: RelaySecurity.parameters(pin: pin, queue: queue))
+    #if os(iOS) && !targetEnvironment(simulator)
+    private func openBleOccupancy(pin: String, fallbackHost: String?, timeoutSeconds: Double) {
+        let bt = BluetoothRelayClient(expectedPin: pin)
+        bluetoothClient = bt
+        bt.openLoopbackPort(timeoutSeconds: timeoutSeconds) { [weak self] localPort in
+            guard let self else { return }
+            self.queue.async {
+                guard self.completion != nil else { bt.close(); return }
+                if let localPort, let nwPort = NWEndpoint.Port(rawValue: localPort) {
+                    self.openTls(endpoint: .hostPort(host: "127.0.0.1", port: nwPort), pin: pin, fallbackHost: fallbackHost, fallbackBle: false)
+                } else {
+                    self.bluetoothClient = nil
+                    if let fallbackHost, PairedMac.validHost(fallbackHost) {
+                        self.openTls(endpoint: .hostPort(host: .init(fallbackHost), port: 5002), pin: pin, fallbackHost: nil, fallbackBle: false)
+                    } else {
+                        self.finish(Status(count: -1))
+                    }
+                }
+            }
+        }
+    }
+    #endif
+    private func openTls(endpoint: NWEndpoint, pin: String, fallbackHost: String?, fallbackBle: Bool) {
+        var rejected = false
+        let current = NWConnection(to: endpoint, using: RelaySecurity.parameters(pin: pin, queue: queue) { rejected = true })
         connection = current
         current.stateUpdateHandler = { [weak self, weak current] state in
             guard let self, let current, self.connection === current else { return }
             switch state {
             case .ready: current.send(content: Data("STATUS1\n".utf8), completion: .contentProcessed { [weak self] error in
-                if error == nil { self?.receive() } else { self?.handleFailure(pin: pin, fallbackHost: fallbackHost) }
+                if error == nil { self?.receive(pin: pin, fallbackHost: fallbackHost, fallbackBle: fallbackBle) } else { self?.handleFailure(pin: pin, fallbackHost: fallbackHost, fallbackBle: fallbackBle) }
             })
-            case .failed, .cancelled: self.handleFailure(pin: pin, fallbackHost: fallbackHost)
+            case .failed, .cancelled:
+                if rejected { self.finish(Status(count: -1)); return }
+                self.handleFailure(pin: pin, fallbackHost: fallbackHost, fallbackBle: fallbackBle)
             default: break
             }
         }
         current.start(queue: queue)
+        // Reserve part of the overall probe timeout for a BLE fallback.
+        if fallbackBle {
+            queue.asyncAfter(deadline: .now() + 2) { [weak self, weak current] in
+                guard let self, let current, self.connection === current, current.state != .ready else { return }
+                if rejected { self.finish(Status(count: -1)); return }
+                self.handleFailure(pin: pin, fallbackHost: nil, fallbackBle: true)
+            }
+        }
     }
-    private func handleFailure(pin: String, fallbackHost: String?) {
+    private func handleFailure(pin: String, fallbackHost: String?, fallbackBle: Bool) {
+        #if os(iOS) && !targetEnvironment(simulator)
+        if fallbackBle {
+            connection?.stateUpdateHandler = nil; connection?.cancel(); connection = nil
+            reply.removeAll()
+            openBleOccupancy(pin: pin, fallbackHost: nil, timeoutSeconds: 3.5)
+            return
+        }
+        #endif
         if let fallbackHost, PairedMac.validHost(fallbackHost) {
             bluetoothClient?.close(); bluetoothClient = nil
             connection?.stateUpdateHandler = nil; connection?.cancel(); connection = nil
             reply.removeAll()
-            openTls(endpoint: .hostPort(host: .init(fallbackHost), port: 5002), pin: pin, fallbackHost: nil)
+            openTls(endpoint: .hostPort(host: .init(fallbackHost), port: 5002), pin: pin, fallbackHost: nil, fallbackBle: false)
         } else {
             finish(Status(count: -1))
         }
     }
-    private func receive() {
+    private func receive(pin: String, fallbackHost: String?, fallbackBle: Bool) {
         connection?.receive(minimumIncompleteLength: 1, maximumLength: 1536) { [weak self] data, _, ended, error in
             guard let self else { return }
             if let data { self.reply.append(data) }
@@ -91,7 +123,7 @@ final class ComputerOccupancy {
                    !name.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) || $0.properties.generalCategory == .format }) { status.names = name }
                 self.finish(status); return
             }
-            if ended || error != nil { self.finish(Status(count: -1)) } else { self.receive() }
+            if ended || error != nil { self.handleFailure(pin: pin, fallbackHost: fallbackHost, fallbackBle: fallbackBle) } else { self.receive(pin: pin, fallbackHost: fallbackHost, fallbackBle: fallbackBle) }
         }
     }
     private func finish(_ count: Status) {

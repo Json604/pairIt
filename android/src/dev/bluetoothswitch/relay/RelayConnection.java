@@ -20,7 +20,7 @@ final class RelayConnection {
                        Consumer<Socket> opened) throws Exception {
         if (!settings.paired()) throw new IOException("Pair a computer first");
         String role = microphone ? " MIC1" : "";
-        RelaySettings.TransportMode mode = microphone ? RelaySettings.TransportMode.WIFI : settings.transportMode();
+        TransportMode mode = microphone ? TransportMode.WIFI : settings.transportMode();
         return openWithTransport(context, host, 5002, settings.pin(), settings.token() + role, mode, 4500, true, opened);
     }
 
@@ -30,7 +30,7 @@ final class RelayConnection {
     }
 
     static boolean confirmPairing(Context context, String host, int port, String pin, String token,
-                                  RelaySettings.TransportMode mode, Consumer<Socket> opened) throws Exception {
+                                  TransportMode mode, Consumer<Socket> opened) throws Exception {
         try (Socket connection = openWithTransport(context, host, port, pin, token + " PAIR1", mode, 4500, false, opened)) {
             return "OK PAIR1".equals(readLine(connection, 64, 2500));
         }
@@ -45,30 +45,44 @@ final class RelayConnection {
 
     /** Asks the pinned computer whether it really requested this installation to connect. */
     static boolean confirmConnectRequest(String host, String pin, String token, String installation) throws Exception {
-        return confirmConnectRequest(null, host, pin, token, installation, RelaySettings.TransportMode.WIFI);
+        return confirmConnectRequest(null, host, pin, token, installation, TransportMode.WIFI);
     }
 
     static boolean confirmConnectRequest(Context context, String host, String pin, String token,
-                                         String installation, RelaySettings.TransportMode mode) throws Exception {
+                                         String installation, TransportMode mode) throws Exception {
         if (installation == null || !installation.matches("[a-f0-9]{32}")) return false;
         if (pin == null || !pin.matches("[a-f0-9]{64}") || token == null || !token.matches("[a-f0-9]{64}")) return false;
         try (Socket connection = openWithTransport(context, host, 5002, pin, token + " WANT1 " + installation,
-                mode == null ? RelaySettings.TransportMode.AUTO : mode, 4500, false, socket -> { })) {
+                mode == null ? TransportMode.AUTO : mode, 4500, false, socket -> { })) {
             return "OK WANT1".equals(readLine(connection, 64, 2500));
         }
     }
 
     /** Read-only pinned-TLS check that the computer is awake, sharing, and has an open listener slot. */
     static boolean probeAvailable(Context context, String host, String expectedPin,
-                                  RelaySettings.TransportMode mode, int timeoutMs) {
+                                  TransportMode mode, int timeoutMs) {
         if (expectedPin == null || !expectedPin.matches("[a-f0-9]{64}")) return false;
-        if (mode.allowsBluetooth() && BluetoothRelayTransport.isAvailable(context)) {
-            try (Socket connection = openPinnedBluetooth(context, expectedPin, "STATUS1", Math.max(4500, timeoutMs), false, mode == RelaySettings.TransportMode.AUTO, s -> { })) {
+        TransportMode resolved = mode == null ? TransportMode.AUTO : mode;
+        if (resolved.prefersWifiFirst()) {
+            if (resolved.allowsWifi() && probeAvailable(host, expectedPin, timeoutMs)) {
+                return true;
+            }
+            if (!resolved.allowsBluetooth() || !BluetoothRelayTransport.isAvailable(context)) {
+                return false;
+            }
+            try (Socket connection = openPinnedBluetooth(context, expectedPin, "STATUS1", Math.max(4500, timeoutMs), false, false, s -> { })) {
+                return checkStatusReply(connection, 1800);
+            } catch (Exception ignored) {
+                return false;
+            }
+        }
+        if (resolved.allowsBluetooth() && BluetoothRelayTransport.isAvailable(context)) {
+            try (Socket connection = openPinnedBluetooth(context, expectedPin, "STATUS1", Math.max(4500, timeoutMs), false, resolved.hasFallback(), s -> { })) {
                 if (checkStatusReply(connection, 1800)) return true;
             } catch (Exception ignored) { }
-            if (!mode.allowsWifi()) return false;
+            if (!resolved.allowsWifi()) return false;
         }
-        return mode.allowsWifi() && probeAvailable(host, expectedPin, timeoutMs);
+        return resolved.allowsWifi() && probeAvailable(host, expectedPin, timeoutMs);
     }
 
     static boolean probeAvailable(String host, String expectedPin, int timeoutMs) {
@@ -91,26 +105,51 @@ final class RelayConnection {
     }
 
     static Socket openWithTransport(Context context, String host, int port, String expectedPin, String message,
-                                    RelaySettings.TransportMode mode, int timeoutMs, boolean streaming,
+                                    TransportMode mode, int timeoutMs, boolean streaming,
                                     Consumer<Socket> opened) throws Exception {
         if (expectedPin == null || !expectedPin.matches("[a-f0-9]{64}")) {
             throw new IOException("Invalid computer identity");
         }
+        TransportMode resolved = mode == null ? TransportMode.AUTO : mode;
+        if (resolved.prefersWifiFirst()) {
+            Exception wifiError = null;
+            if (resolved.allowsWifi() && RelaySettings.validHost(host)) {
+                try {
+                    int wifiBudget = resolved.hasFallback() ? Math.min(timeoutMs, 2800) : timeoutMs;
+                    return openPinned(host, port, expectedPin, message, wifiBudget, streaming, opened);
+                } catch (Exception error) {
+                    if (ConnectionHealth.identityRejected(error)) throw error;
+                    wifiError = error;
+                    if (!resolved.allowsBluetooth()) throw error;
+                }
+            } else if (!resolved.allowsBluetooth()) {
+                throw new IOException("Computer address unavailable");
+            }
+            if (context != null && BluetoothRelayTransport.isAvailable(context)) {
+                return openPinnedBluetooth(context, expectedPin, message,
+                        Math.max(8500, timeoutMs), streaming, false, opened);
+            }
+            if (wifiError != null) throw wifiError;
+            throw new IOException(context != null && !BluetoothRelayTransport.hasPermissions(context)
+                    ? "Computer Wi-Fi unavailable — allow Nearby devices for BLE fallback"
+                    : "Computer unreachable on Wi-Fi and Bluetooth is off");
+        }
+
         Exception btError = null;
-        if (mode.allowsBluetooth() && context != null && BluetoothRelayTransport.isAvailable(context)) {
+        if (resolved.allowsBluetooth() && context != null && BluetoothRelayTransport.isAvailable(context)) {
             try {
-                // Give Auto mode the same full Bluetooth budget (8.5 s) once the Mac is visible over BLE
+                // Give Auto (BLE -> Wi-Fi) the full Bluetooth budget (8.5 s) once the Mac is visible over BLE
                 // so transient GATT/L2CAP retries succeed over Bluetooth instead of falling back to Wi-Fi,
                 // while still failing fast (~3.6 s) to Wi-Fi if no Mac BLE beacon is nearby.
                 return openPinnedBluetooth(context, expectedPin, message,
                         Math.max(8500, timeoutMs),
-                        streaming, mode == RelaySettings.TransportMode.AUTO, opened);
+                        streaming, resolved.hasFallback(), opened);
             } catch (Exception error) {
                 if (ConnectionHealth.identityRejected(error)) throw error;
                 btError = error;
-                if (!mode.allowsWifi()) throw error;
+                if (!resolved.allowsWifi()) throw error;
             }
-        } else if (mode == RelaySettings.TransportMode.BLUETOOTH) {
+        } else if (resolved == TransportMode.BLUETOOTH) {
             throw new IOException(context != null && !BluetoothRelayTransport.hasPermissions(context)
                     ? "Allow Nearby devices permission for Bluetooth audio"
                     : "Turn on Bluetooth on both devices");

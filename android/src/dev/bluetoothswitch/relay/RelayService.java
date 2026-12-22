@@ -117,7 +117,7 @@ public class RelayService extends Service {
     };
 
     private boolean canReachTransport() {
-        RelaySettings.TransportMode mode = settings.transportMode();
+        TransportMode mode = settings.transportMode();
         return (mode.allowsBluetooth() && BluetoothRelayTransport.isAvailable(this))
                 || (mode.allowsWifi() && (networkAvailable || hasLocalNetwork(this)));
     }
@@ -188,7 +188,7 @@ public class RelayService extends Service {
         if (!ExternalOutputRecovery.shouldWakeOnBluetooth(
                 saved.autoReconnect(), saved.paired(), saved.outputRecoveryPin(), saved.pin(), saved.output() == OutputRoute.SPEAKER)) return;
         if (!hasExternalAudioOutput(context)) return;
-        RelaySettings.TransportMode mode = saved.transportMode();
+        TransportMode mode = saved.transportMode();
         boolean pathReady = (mode.allowsBluetooth() && BluetoothRelayTransport.isAvailable(context))
                 || (mode.allowsWifi() && hasLocalNetwork(context));
         if (!pathReady) return;
@@ -251,7 +251,7 @@ public class RelayService extends Service {
                 }
                 RelaySettings saved = new RelaySettings(appContext);
                 String installation = saved.installationId();
-                RelaySettings.TransportMode mode = saved.transportMode();
+                TransportMode mode = saved.transportMode();
                 boolean confirmed;
                 try {
                     confirmed = RelayConnection.confirmConnectRequest(
@@ -421,7 +421,7 @@ public class RelayService extends Service {
     private void startWakeProbe() {
         final int ticket = ++wakeProbeTicket;
         final String pin = settings.pin();
-        final RelaySettings.TransportMode mode = settings.transportMode();
+        final TransportMode mode = settings.transportMode();
         locks.probeWindow(mode.allowsWifi());
         new Thread(() -> {
             long start = SystemClock.elapsedRealtime();
@@ -437,7 +437,7 @@ public class RelayService extends Service {
                 if (mode.allowsBluetooth() && BluetoothRelayTransport.isAvailable(RelayService.this)
                         && (!btTriedOnce || elapsed >= 2600L)) {
                     btTriedOnce = true;
-                    if (RelayConnection.probeAvailable(RelayService.this, "", pin, RelaySettings.TransportMode.BLUETOOTH, 2500)) {
+                    if (RelayConnection.probeAvailable(RelayService.this, "", pin, TransportMode.BLUETOOTH, 2500)) {
                         onWakeProbeSucceeded(ticket);
                         return;
                     }
@@ -1219,7 +1219,7 @@ public class RelayService extends Service {
                     } else if (requestedMac || reconnectable()) {
                         failures++;
                         if (!reconnectable()) {
-                            String hint = settings.transportMode() == RelaySettings.TransportMode.BLUETOOTH
+                            String hint = settings.transportMode() == TransportMode.BLUETOOTH
                                     ? "Keep Bluetooth on and PairIt open on your Mac, then tap Connect."
                                     : "Keep PairIt open on your computer, then tap Connect.";
                             main.post(() -> pausePlayback(RelayState.Phase.ERROR, "Computer unavailable", hint));

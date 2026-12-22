@@ -72,7 +72,7 @@ final class NearbyDevices: NSObject, ObservableObject, NetServiceBrowserDelegate
     }
 
     func start(mode: String = UserDefaults.standard.string(forKey: "transportMode") ?? "auto", savedMacs: [PairedMac] = []) {
-        let normalized = ["auto", "bluetooth", "wifi"].contains(mode) ? mode : "auto"
+        let normalized = ["auto", "auto_wifi", "bluetooth", "wifi"].contains(mode) ? mode : "auto"
         self.savedMacs = savedMacs
         if running && self.mode == normalized && !blePaused {
             publish()
@@ -167,7 +167,7 @@ final class NearbyDevices: NSObject, ObservableObject, NetServiceBrowserDelegate
 
     func centralManager(_ central: CBCentralManager, didDiscover peripheral: CBPeripheral, advertisementData: [String: Any], rssi RSSI: NSNumber) {
         guard running, !blePaused, central === self.central else { return }
-        let rawName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? peripheral.name ?? ""
+        let rawName = (advertisementData[CBAdvertisementDataLocalNameKey] as? String) ?? ""
         let advName = rawName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard let matched = matchSavedMac(advName: advName) else { return }
         let now = Date()
@@ -181,17 +181,17 @@ final class NearbyDevices: NSObject, ObservableObject, NetServiceBrowserDelegate
             let p = (mac.platform ?? "").lowercased()
             return p.isEmpty || p == "macos" || p == "mac"
         }
-        if advName.hasPrefix("pairit-"), advName.count >= 15 {
-            let start = advName.index(advName.startIndex, offsetBy: 7)
-            let end = advName.index(start, offsetBy: 8)
-            let prefix = String(advName[start..<end])
-            return savedMacs.first { isMac($0) && $0.pin.hasPrefix(prefix) }
+        // Service-filtered advertisements can omit or truncate the local name.
+        // Only show a unique saved match. The connection still verifies its pin.
+        let prefix: String
+        if advName.isEmpty || advName == "pairit" {
+            prefix = ""
+        } else {
+            guard advName.hasPrefix("pairit-"), advName.count <= 15 else { return nil }
+            prefix = String(advName.dropFirst(7))
         }
-        if advName.isEmpty {
-            let macs = savedMacs.filter(isMac)
-            return macs.count == 1 ? macs.first : nil
-        }
-        return nil
+        let matches = savedMacs.filter { isMac($0) && $0.pin.hasPrefix(prefix) }
+        return matches.count == 1 ? matches.first : nil
     }
 
     func showTogether(_ active: Bool) {

@@ -59,10 +59,16 @@ with tempfile.TemporaryDirectory(prefix="pairit-android-check-") as temporary:
     subprocess.run(["java", "-cp", temporary, "dev.bluetoothswitch.relay.PresentationWireCheck"], check=True)
 
 
-# Standalone recovery policy also runs without Android runtime.
+# Standalone recovery, discovery and transport mode policies run without Android runtime.
 with tempfile.TemporaryDirectory() as out:
-    subprocess.run(["javac","-d",out,str(android/"src/dev/bluetoothswitch/relay/ExternalOutputRecovery.java"),str(android/"tests/ExternalOutputRecoveryCheck.java")],check=True)
+    subprocess.run(["javac","-d",out,
+                    str(android/"src/dev/bluetoothswitch/relay/ExternalOutputRecovery.java"),
+                    str(android/"src/dev/bluetoothswitch/relay/BleDiscovery.java"),
+                    str(android/"src/dev/bluetoothswitch/relay/TransportMode.java"),
+                    str(android/"tests/ExternalOutputRecoveryCheck.java"),
+                    str(android/"tests/TransportModeCheck.java")],check=True)
     subprocess.run(["java","-cp",out,"dev.bluetoothswitch.relay.ExternalOutputRecoveryCheck"],check=True)
+    subprocess.run(["java","-cp",out,"dev.bluetoothswitch.relay.TransportModeCheck"],check=True)
 
 with tempfile.TemporaryDirectory() as out:
     subprocess.run(["javac","-d",out,str(android/"src/dev/bluetoothswitch/relay/RelayState.java"),str(android/"src/dev/bluetoothswitch/relay/NotificationPlayback.java"),str(android/"tests/NotificationPlaybackCheck.java")],check=True)

@@ -8,7 +8,7 @@ import java.util.function.IntConsumer;
 
 /** Pinned, bounded display-only query. Unknown/older companions return -1. */
 final class ComputerOccupancy {
-    static void check(Context context, NearbyDevices.Device device, RelaySettings.TransportMode mode, IntConsumer completed) {
+    static void check(Context context, NearbyDevices.Device device, TransportMode mode, IntConsumer completed) {
         Handler main = new Handler(Looper.getMainLooper());
         Context appContext = context == null ? null : context.getApplicationContext();
         Thread worker = new Thread(() -> {

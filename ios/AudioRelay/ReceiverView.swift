@@ -105,6 +105,11 @@ struct ReceiverView: View {
                     nearby.start(mode: newMode, savedMacs: pairing.computers)
                     syncBleDiscoveryPause()
                 }
+                pairingReady = false
+                if receiver.phase.macSelected {
+                    receiver.disconnect()
+                    connectionNotice = "Mode changed. Tap Connect to reconnect."
+                }
             }
             .onChange(of: ads.ready) { _, ready in if ready { ads.appOpen.prepare() } }
             .onChange(of: ads.openingScreen) { _, opening in if !opening { confirmTrustedNearby(nearby.computers) } }
@@ -391,6 +396,7 @@ struct ReceiverView: View {
                             .font(.caption).foregroundStyle(RelayPalette.secondary)
                     }.fixedSize(horizontal: false, vertical: true)
                 }
+                transportModeBar
                 Button {
                     if let mac = pairing.mac { connectExplicitly(mac, host: pairing.hostOverride) }
                     else { incomingCode = ""; sheet = .pair }
@@ -415,6 +421,7 @@ struct ReceiverView: View {
                 .font(.subheadline).multilineTextAlignment(.center)
             Spacer(minLength: 0)
             VStack(spacing: 12) {
+                transportModeBar
                 if !receiver.computerVolumeText.isEmpty {
                     Text(receiver.computerVolumeText).font(.caption).foregroundStyle(RelayPalette.secondary)
                         .accessibilityLabel(receiver.computerVolumeText + (receiver.computerVolumeLinked ? ". The computer’s volume keys change this iPhone’s volume." : ". Phone volume is separate."))
@@ -452,6 +459,43 @@ struct ReceiverView: View {
 
             }.padding(18).foregroundStyle(RelayPalette.ink).frost(26)
         }
+    }
+    private var transportModeBar: some View {
+        let options: [(id: String, top: String, bottom: String, label: String)] = [
+            ("auto", "Auto", "BLE → Wi-Fi", "Auto, BLE first then Wi-Fi"),
+            ("auto_wifi", "Auto", "Wi-Fi → BLE", "Auto, Wi-Fi first then BLE"),
+            ("bluetooth", "BLE", "only", "BLE only"),
+            ("wifi", "Wi-Fi", "only", "Wi-Fi only")
+        ]
+        let current = options.contains(where: { $0.id == transportMode }) ? transportMode : "auto"
+        return HStack(spacing: 3) {
+            ForEach(options, id: \.id) { opt in
+                let selected = current == opt.id
+                Button {
+                    if transportMode != opt.id {
+                        transportMode = opt.id
+                        selectionCount += 1
+                    }
+                } label: {
+                    VStack(spacing: 1) {
+                        Text(opt.top).font(.system(size: 11, weight: .semibold))
+                        Text(opt.bottom).font(.system(size: 9, weight: .medium))
+                            .opacity(selected ? 0.86 : 0.72)
+                    }
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                    .frame(maxWidth: .infinity, minHeight: 42)
+                    .foregroundStyle(selected ? Color.white : RelayPalette.ink)
+                    .background(selected ? Color(white: 0.07) : .clear, in: RoundedRectangle(cornerRadius: 12))
+                }
+                .buttonStyle(RelayControlButtonStyle(scales: false))
+                .accessibilityLabel(opt.label)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+            }
+        }
+        .padding(4)
+        .background(Color(white: 0.92), in: RoundedRectangle(cornerRadius: 16))
+        .animation(reduced ? nil : .easeOut(duration: 0.18), value: current)
     }
     private func connectTools(connected: Bool) -> some View {
         HStack(spacing: 8) {
@@ -584,7 +628,8 @@ struct ReceiverView: View {
         switch transportMode {
         case "bluetooth": return "Open PairIt on your Mac with Bluetooth on."
         case "wifi": return "Open PairIt on your computer on the same Wi-Fi."
-        default: return "Open PairIt on your computer (Bluetooth or Wi-Fi)."
+        case "auto_wifi": return "Open PairIt on your computer (Wi-Fi first, then BLE)."
+        default: return "Open PairIt on your computer (BLE first, then Wi-Fi)."
         }
     }
     private var discoveryFooterText: String {
@@ -722,17 +767,6 @@ struct ReceiverView: View {
                             computerToForget = computer
                         } label: { Image(systemName: "minus.circle").frame(width: 44, height: 44) }.disabled(disconnecting).accessibilityLabel("Forget " + computer.displayName)
                     }.frame(minHeight: 44)
-                }
-                Divider()
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Audio transport").font(.subheadline.weight(.medium))
-                    Picker("Audio transport", selection: $transportMode) {
-                        Text("Auto").tag("auto")
-                        Text("Bluetooth").tag("bluetooth")
-                        Text("Wi-Fi").tag("wifi")
-                    }.pickerStyle(.segmented)
-                    Text(transportMode == "bluetooth" ? "Direct Mac Bluetooth only." : transportMode == "wifi" ? "Local Wi-Fi only." : "Bluetooth first, Wi-Fi fallback.")
-                        .font(.caption2).foregroundStyle(RelayPalette.secondary)
                 }
                 Divider()
                 VStack(alignment: .leading, spacing: 4) {

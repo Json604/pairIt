@@ -82,16 +82,19 @@ final class NearbyDevices {
     private int generation;
     int invitationPort;
     private boolean resolving, phones, running;
-    private RelaySettings.TransportMode mode = RelaySettings.TransportMode.AUTO;
+    private TransportMode mode = TransportMode.AUTO;
+
+    private long retryBleAt;
 
     private final Runnable pruneBle = new Runnable() {
         @Override public void run() {
-            if (!running || phones || bleCallback == null) return;
+            if (!BleDiscovery.eligible(running, phones, mode)) return;
+            ensureBleScan();
             long now = SystemClock.elapsedRealtime();
             boolean removed = false;
             Iterator<Map.Entry<String, BleHit>> it = bleDevices.entrySet().iterator();
             while (it.hasNext()) {
-                if (now - it.next().getValue().lastSeenMs > BLE_STALE_MS) {
+                if (now - it.next().getValue().lastSeenMs > BLE_STALE_MS || bleCallback == null) {
                     it.remove();
                     removed = true;
                 }
@@ -140,7 +143,7 @@ final class NearbyDevices {
         return isRunning(phones, settings.configuredTransportMode());
     }
 
-    boolean isRunning(boolean phones, RelaySettings.TransportMode mode) {
+    boolean isRunning(boolean phones, TransportMode mode) {
         return running && this.phones == phones && (phones || this.mode == mode);
     }
 
@@ -148,32 +151,52 @@ final class NearbyDevices {
         ensureStarted(phones, settings.configuredTransportMode());
     }
 
-    void ensureStarted(boolean phones, RelaySettings.TransportMode mode) {
+    void ensureStarted(boolean phones, TransportMode mode) {
         if (!isRunning(phones, mode)) start(phones, mode);
     }
 
     void start(boolean phones) {
+        stop(); // Explicit refresh also recovers a silently stalled scanner.
         start(phones, settings.configuredTransportMode());
     }
 
-    void start(boolean phones, RelaySettings.TransportMode mode) {
-        stop();
+    void start(boolean phones, TransportMode mode) {
+        // Switching priority must not consume another Android BLE scan registration.
+        boolean keepScan = BleDiscovery.eligible(running, this.phones, this.mode)
+                && BleDiscovery.eligible(true, phones, mode == null ? TransportMode.AUTO : mode);
+        stop(keepScan);
         this.phones = phones;
-        this.mode = mode == null ? RelaySettings.TransportMode.AUTO : mode;
+        this.mode = mode == null ? TransportMode.AUTO : mode;
         this.running = true;
         final int session = generation;
         if (phones || this.mode.allowsWifi()) {
             discover(session);
         }
         if (!phones && this.mode.allowsBluetooth()) {
-            startBleDiscovery(session);
+            ensureBleScan();
+            main.postDelayed(pruneBle, 3000);
         }
         advertise(session);
     }
 
     @SuppressLint("MissingPermission")
-    private void startBleDiscovery(int session) {
-        if (session != generation || !BluetoothRelayTransport.isAvailable(appContext)) return;
+    private void ensureBleScan() {
+        try {
+            if (!BluetoothRelayTransport.isAvailable(appContext)) {
+                stopBleScan();
+                return;
+            }
+            if (bleCallback == null && SystemClock.elapsedRealtime() >= retryBleAt) {
+                startBleDiscovery();
+            }
+        } catch (RuntimeException unavailable) {
+            stopBleScan();
+            retryBleAt = SystemClock.elapsedRealtime() + 10_000L;
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void startBleDiscovery() {
         BluetoothManager btManager = appContext.getSystemService(BluetoothManager.class);
         BluetoothAdapter adapter = btManager == null ? null : btManager.getAdapter();
         BluetoothLeScanner scanner = adapter == null ? null : adapter.getBluetoothLeScanner();
@@ -186,11 +209,10 @@ final class NearbyDevices {
                 BluetoothDevice dev = result.getDevice();
                 ScanRecord record = result.getScanRecord();
                 String rawName = record != null ? record.getDeviceName() : null;
-                if (rawName == null) {
-                    try { rawName = dev.getName(); } catch (RuntimeException ignored) { }
-                }
-                final String advName = rawName == null ? "" : rawName.trim().toLowerCase(Locale.US);
-                main.post(() -> handleBleDiscovery(session, dev, advName));
+                // A cached system name can describe the Mac instead of its PairIt service.
+                main.post(() -> {
+                    if (bleCallback == this) handleBleDiscovery(dev, rawName == null ? "" : rawName);
+                });
             }
 
             @Override
@@ -202,7 +224,8 @@ final class NearbyDevices {
             @Override
             public void onScanFailed(int errorCode) {
                 main.post(() -> {
-                    if (session == generation) {
+                    if (bleCallback == this) {
+                        retryBleAt = SystemClock.elapsedRealtime() + 10_000L;
                         bleCallback = null;
                         bleScanner = null;
                     }
@@ -218,20 +241,12 @@ final class NearbyDevices {
                 .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
                 .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
                 .build();
-        try {
-            scanner.startScan(Collections.singletonList(filter), scanSettings, callback);
-            bleScanner = scanner;
-            bleCallback = callback;
-            main.removeCallbacks(pruneBle);
-            main.postDelayed(pruneBle, 3000);
-        } catch (RuntimeException ignored) {
-            bleScanner = null;
-            bleCallback = null;
-        }
+        scanner.startScan(Collections.singletonList(filter), scanSettings, callback);
+        bleScanner = scanner;
+        bleCallback = callback;
     }
 
-    private void handleBleDiscovery(int session, BluetoothDevice dev, String advName) {
-        if (session != generation || !running || phones) return;
+    private void handleBleDiscovery(BluetoothDevice dev, String advName) {
         PairingCode matched = matchSavedMac(advName);
         if (matched == null) return;
         BluetoothRelayTransport.hintDevice(matched.pin, dev);
@@ -246,29 +261,13 @@ final class NearbyDevices {
     }
 
     private PairingCode matchSavedMac(String advName) {
-        List<PairingCode> savedList = settings.savedComputers();
-        if (savedList.isEmpty()) return null;
-        if (advName.startsWith("pairit-") && advName.length() >= 15) {
-            String prefix = advName.substring(7, 15);
-            for (PairingCode code : savedList) {
-                if (isMacPlatform(code.platform) && code.pin.startsWith(prefix)) {
-                    return code;
-                }
-            }
-            return null;
+        PairingCode match = null;
+        for (PairingCode code : settings.savedComputers()) {
+            if (!isMacPlatform(code.platform) || !BleDiscovery.matches(advName, code.pin)) continue;
+            if (match != null) return null;
+            match = code;
         }
-        // Fallback when Android omits the scan-response local name: match only if there is a single saved Mac.
-        if (advName.isEmpty()) {
-            PairingCode soleMac = null;
-            for (PairingCode code : savedList) {
-                if (isMacPlatform(code.platform)) {
-                    if (soleMac != null) return null;
-                    soleMac = code;
-                }
-            }
-            return soleMac;
-        }
-        return null;
+        return match;
     }
 
     private static boolean isMacPlatform(String platform) {
@@ -431,22 +430,30 @@ final class NearbyDevices {
     }
 
     @SuppressLint("MissingPermission")
-    void stop() {
-        generation++;
-        running = false;
-        main.removeCallbacks(pruneBle);
+    private void stopBleScan() {
         if (bleScanner != null && bleCallback != null) {
             try { bleScanner.stopScan(bleCallback); } catch (RuntimeException ignored) { }
         }
         bleScanner = null;
         bleCallback = null;
+    }
+
+    void stop() { stop(false); }
+
+    private void stop(boolean keepScan) {
+        generation++;
+        running = false;
+        main.removeCallbacks(pruneBle);
+        if (!keepScan) {
+            stopBleScan();
+            bleDevices.clear();
+        }
         if (listener != null) try { manager.stopServiceDiscovery(listener); } catch (RuntimeException ignored) { }
         if (registration != null) try { manager.unregisterService(registration); } catch (RuntimeException ignored) { }
         listener = null;
         registration = null;
         ownName = null;
         devices.clear();
-        bleDevices.clear();
         pending.clear();
         queue.clear();
         resolving = false;

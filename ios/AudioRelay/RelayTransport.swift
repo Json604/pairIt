@@ -290,37 +290,52 @@ final class RelayTransport {
         #if os(iOS) && !targetEnvironment(simulator)
         let platform = mac.platform ?? ""
         let macPlatform = platform.isEmpty || platform == "macos" || platform == "mac"
-        if hostOverride == nil && (mode == "bluetooth" || mode == "auto") && macPlatform {
-            let bt = BluetoothRelayClient(expectedPin: mac.pin)
-            bluetoothClient = bt
-            let ticket = retryTicket
-            bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 8.0 : 6.0) { [weak self] localPort in
-                guard let self else { return }
-                self.queue.async {
-                    guard self.running, self.retryTicket == ticket else { bt.close(); return }
-                    if let localPort, let nwPort = NWEndpoint.Port(rawValue: localPort) {
-                        self.usingBluetooth = true
-                        self.openTlsConnection(to: .hostPort(host: "127.0.0.1", port: nwPort))
-                    } else {
-                        self.bluetoothClient = nil
-                        if mode == "bluetooth" {
-                            self.reconnect()
-                        } else {
-                            let fallback = self.discovered ?? PairingConfirmation.cachedEndpoint(forPin: self.mac.pin) ?? .hostPort(host: .init(self.mac.host), port: self.port)
-                            self.openTlsConnection(to: fallback)
-                        }
-                    }
-                }
+        if hostOverride == nil && mode == "auto_wifi" && macPlatform {
+            let wifiEndpoint = discovered ?? PairingConfirmation.cachedEndpoint(forPin: mac.pin) ?? (PairedMac.validHost(mac.host) ? .hostPort(host: .init(mac.host), port: port) : nil)
+            if let wifiEndpoint {
+                openTlsConnection(to: wifiEndpoint, fallbackToBle: true)
+            } else {
+                openBleTransport(mode: mode)
             }
+            return
+        }
+        if hostOverride == nil && (mode == "bluetooth" || mode == "auto") && macPlatform {
+            openBleTransport(mode: mode)
             return
         }
         #endif
         let endpoint = hostOverride.map { NWEndpoint.hostPort(host: .init($0), port: port) }
             ?? discovered ?? PairingConfirmation.cachedEndpoint(forPin: mac.pin) ?? .hostPort(host: .init(mac.host), port: port)
-        openTlsConnection(to: endpoint)
+        openTlsConnection(to: endpoint, fallbackToBle: false)
     }
 
-    private func openTlsConnection(to endpoint: NWEndpoint) {
+    #if os(iOS) && !targetEnvironment(simulator)
+    private func openBleTransport(mode: String) {
+        let bt = BluetoothRelayClient(expectedPin: mac.pin)
+        bluetoothClient = bt
+        let ticket = retryTicket
+        bt.openLoopbackPort(timeoutSeconds: mode == "bluetooth" ? 8.0 : 6.0) { [weak self] localPort in
+            guard let self else { return }
+            self.queue.async {
+                guard self.running, self.retryTicket == ticket else { bt.close(); return }
+                if let localPort, let nwPort = NWEndpoint.Port(rawValue: localPort) {
+                    self.usingBluetooth = true
+                    self.openTlsConnection(to: .hostPort(host: "127.0.0.1", port: nwPort), fallbackToBle: false)
+                } else {
+                    if mode == "bluetooth" || mode == "auto_wifi" {
+                        self.reconnect()
+                    } else {
+                        self.bluetoothClient = nil
+                        let fallback = self.discovered ?? PairingConfirmation.cachedEndpoint(forPin: self.mac.pin) ?? .hostPort(host: .init(self.mac.host), port: self.port)
+                        self.openTlsConnection(to: fallback, fallbackToBle: false)
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    private func openTlsConnection(to endpoint: NWEndpoint, fallbackToBle: Bool = false) {
         guard running else { return }
         var identityRejected = false
         let parameters = RelaySecurity.parameters(pin: mac.pin, queue: queue) { identityRejected = true }
@@ -339,16 +354,35 @@ final class RelayTransport {
                 self.onState?("Getting audio ready"); self.startTimer(); self.receive(current)
             case .failed:
                 if identityRejected { self.suspend(); self.onUnavailable?() }
-                else { self.reconnect() }
+                else {
+                    #if os(iOS) && !targetEnvironment(simulator)
+                    if fallbackToBle {
+                        let old = self.connection; self.connection = nil; old?.cancel()
+                        self.openBleTransport(mode: "auto_wifi")
+                        return
+                    }
+                    #endif
+                    self.reconnect()
+                }
             case .waiting: self.onState?("Waiting for your computer and local network")
             default: break
             }
         }
         current.start(queue: queue)
         let ticket = retryTicket
-        queue.asyncAfter(deadline: .now() + 8) { [weak self, weak current] in
+        let waitSeconds: Double = fallbackToBle ? 2.8 : 8.0
+        queue.asyncAfter(deadline: .now() + waitSeconds) { [weak self, weak current] in
             guard let self, let current, self.running, self.retryTicket == ticket, self.connection === current else { return }
-            if current.state != .ready { self.reconnect() }
+            if current.state != .ready {
+                #if os(iOS) && !targetEnvironment(simulator)
+                if fallbackToBle {
+                    let old = self.connection; self.connection = nil; old?.cancel()
+                    self.openBleTransport(mode: "auto_wifi")
+                    return
+                }
+                #endif
+                self.reconnect()
+            }
         }
     }
     private func reconnect() {
