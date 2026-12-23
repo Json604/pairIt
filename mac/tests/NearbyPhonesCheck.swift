@@ -82,13 +82,22 @@ struct NearbyPhonesCheck {
             }
             return callbacks >= target
         }
+        // No Bonjour events during playback. A fresh model must still get its
+        // persisted rows, even if the next connection changes nothing in storage.
+        nearby.setStreamingActive(true)
+        nearby.start(token: "test", pin: "test")
+        precondition(waitForCallback(1), "Saved phones must appear without a discovery event")
+        precondition(latest.map(\.name) == ["moto g85 5G", "Pixel 9"])
+        precondition(latest.allSatisfy { !$0.available })
+        precondition(Set(latest[0].allIDs) == Set([id1, id2, id3]))
+
         nearby.remember([RelayPhone(id: UUID(), name: "Pixel 9", state: .listening, level: nil, canDisconnect: true, installation: id4)])
-        precondition(waitForCallback(1), "Timed out waiting for remember callback")
+        precondition(waitForCallback(2), "Timed out waiting for remember callback")
         precondition(latest.map(\.name) == ["Pixel 9", "moto g85 5G"])
         precondition(Set(latest[1].allIDs) == Set([id1, id2, id3]))
 
         nearby.forget(latest[1].allIDs)
-        precondition(waitForCallback(2), "Timed out waiting for forget callback")
+        precondition(waitForCallback(3), "Timed out waiting for forget callback")
         precondition(latest.map(\.name) == ["Pixel 9"])
         let remaining = defaults.array(forKey: "rememberedPhones") as? [[String: String]] ?? []
         precondition(remaining.count == 1 && remaining[0]["id"] == id4)

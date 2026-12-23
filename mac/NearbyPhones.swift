@@ -103,6 +103,10 @@ final class NearbyPhones {
     func start(token: String, pin: String) {
         queue.async {
             self.token = token; self.pin = pin
+            // Bonjour reports changes in reachability. An empty network may
+            // never produce a callback, but saved phones are already available.
+            self.results.removeAll()
+            self.publish()
             guard !self.browsingPaused else { return }
             self.startBrowserLocked()
         }

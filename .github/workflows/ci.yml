@@ -97,6 +97,8 @@ jobs:
           artifacts/output-recovery-check
           xcrun swiftc -swift-version 5 -framework Security mac/LocalIdentity.swift mac/tests/LocalIdentityCheck.swift -o artifacts/local-identity-check
           artifacts/local-identity-check
+          xcrun swiftc mac/NearbyPhones.swift mac/tests/NearbyPhonesCheck.swift -o artifacts/nearby-phones-check
+          artifacts/nearby-phones-check
           xcrun swiftc -swift-version 5 apple/RelayStyle.swift apple/ReleaseUpdates.swift mac/tests/ReleaseUpdateCheck.swift -o artifacts/release-update-check
           artifacts/release-update-check
       - name: Computer volume protocol and PCM checks
